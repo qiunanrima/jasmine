@@ -311,5 +311,4 @@ object SettingsAdvancedScreen : SearchableSettings {
             ),
         )
     }
-
 }

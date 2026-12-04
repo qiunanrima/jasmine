@@ -16,6 +16,7 @@ import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.source.builtin.base.AlignedPageResult
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
+import eu.kanade.tachiyomi.source.builtin.base.copyFilterStates
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.Page
@@ -44,19 +45,19 @@ class CosplayteleSource(
             ?: CTConstants.DEFAULT_BASE_URL
 
     @Volatile
-    private var _ctClient: CTClient? = null
+    private var cachedCtClient: CTClient? = null
 
     private fun getClient(): CTClient {
-        _ctClient?.let { return it }
+        cachedCtClient?.let { return it }
         synchronized(this) {
-            _ctClient?.let { return it }
+            cachedCtClient?.let { return it }
             val prefs = getSourcePreferences()
             val customBaseUrl = baseUrl
             val config = CTConfig.builder()
                 .baseUrl(customBaseUrl)
                 .build()
             val client = CTClient(config)
-            _ctClient = client
+            cachedCtClient = client
             return client
         }
     }
@@ -86,7 +87,11 @@ class CosplayteleSource(
         parsePostList(result)
     }
 
-    override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult = withContext(Dispatchers.IO) {
+    override suspend fun fetchSearchComics(
+        page: Int,
+        query: String,
+        filters: FilterList,
+    ): AlignedPageResult = withContext(Dispatchers.IO) {
         var categorySlug: String? = null
         var popularRange: String? = null
 
@@ -188,6 +193,16 @@ class CosplayteleSource(
         CategoryFilter(),
     )
 
+    override fun snapshotFilters(filters: FilterList): FilterList {
+        val category = filters.filterIsInstance<CategoryFilter>().singleOrNull()
+        val fresh = FilterList(
+            getFilterList().map {
+                if (it is CategoryFilter && category != null) category.fresh() else it
+            },
+        )
+        return copyFilterStates(filters, fresh)
+    }
+
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val baseUrlPref = EditTextPreference(screen.context).apply {
             key = PREF_KEY_BASE_URL
@@ -230,9 +245,11 @@ class CosplayteleSource(
 
     // region Filters --------------------------------------------------------------------------------
 
-    private class CategoryFilter(
+    internal class CategoryFilter(
         private val categories: List<Pair<String, String>> = CATEGORIES,
     ) : Filter.Select<String>("分类筛选", categories.map { it.first }.toTypedArray()) {
+        fun fresh(): CategoryFilter = CategoryFilter(categories.toList())
+
         fun selectedSlug(): String? {
             val idx = state
             return if (idx in categories.indices && categories[idx].second.isNotBlank()) {

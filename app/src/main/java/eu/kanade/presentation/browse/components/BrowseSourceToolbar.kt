@@ -63,7 +63,11 @@ fun BrowseSourceToolbar(
                     if (source is BaseAlignedMangaSource && onLoginClick != null) {
                         add(
                             AppBar.Action(
-                                title = if (source.isUserLoggedIn) "账号: ${source.savedAccount ?: ""}" else stringResource(MR.strings.login),
+                                title = if (source.isUserLoggedIn) {
+                                    "账号: ${source.savedAccount ?: ""}"
+                                } else {
+                                    stringResource(MR.strings.login)
+                                },
                                 icon = MaterialSymbols.Rounded.Person,
                                 onClick = onLoginClick,
                             ),
@@ -83,7 +87,9 @@ fun BrowseSourceToolbar(
                             title = stringResource(MR.strings.action_display_mode),
                             icon = when (displayMode) {
                                 LibraryDisplayMode.List -> MaterialSymbols.AutoMirroredRounded.ViewList
-                                LibraryDisplayMode.DetailedList -> MaterialSymbols.AutoMirroredRounded.FormatListBulleted
+                                LibraryDisplayMode.DetailedList -> {
+                                    MaterialSymbols.AutoMirroredRounded.FormatListBulleted
+                                }
                                 else -> MaterialSymbols.Rounded.ViewModule
                             },
                             onClick = { selectingDisplayMode = true },

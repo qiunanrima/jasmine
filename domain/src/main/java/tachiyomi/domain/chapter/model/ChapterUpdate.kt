@@ -17,6 +17,7 @@ data class ChapterUpdate(
     val scanlator: String? = null,
     val version: Long? = null,
     val memo: JsonObject? = null,
+    val clearScanlator: Boolean = false,
 )
 
 fun Chapter.toChapterUpdate(): ChapterUpdate {
@@ -37,3 +38,15 @@ fun Chapter.toChapterUpdate(): ChapterUpdate {
         memo,
     )
 }
+
+/** Source refreshes must never write a snapshot of the reader's state. */
+fun Chapter.toSourceChapterUpdate(): ChapterUpdate = ChapterUpdate(
+    id = id,
+    name = name,
+    dateUpload = dateUpload,
+    chapterNumber = chapterNumber,
+    sourceOrder = sourceOrder,
+    scanlator = scanlator,
+    memo = memo,
+    clearScanlator = scanlator == null,
+)

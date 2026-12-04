@@ -5,9 +5,17 @@ import androidx.core.content.edit
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import logcat.LogPriority
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.chapter.repository.ChapterRepository
 import tachiyomi.domain.manga.model.Manga
 
 /**
@@ -20,6 +28,7 @@ import tachiyomi.domain.manga.model.Manga
 class DownloadPendingDeleter(
     context: Context,
     private val json: Json,
+    private val chapterRepository: ChapterRepository,
 ) {
 
     /**
@@ -31,6 +40,7 @@ class DownloadPendingDeleter(
      * Last added chapter, used to avoid decoding from the preference too often.
      */
     private var lastAddedEntry: Entry? = null
+    private val drainMutex = Mutex()
 
     /**
      * Adds a list of chapters for future deletion.
@@ -81,20 +91,43 @@ class DownloadPendingDeleter(
     /**
      * Returns the list of chapters to be deleted grouped by its manga.
      *
-     * Note: the returned list of manga and chapters only contain basic information needed by the
-     * downloader, so don't use them for anything else.
+     * Refresh chapter state before deletion so bookmark and read protections use current values.
      */
+    suspend fun getPendingChapters(): Map<Manga, List<Chapter>> = drainMutex.withLock {
+        val entries = snapshotEntries()
+        try {
+            val resolved = entries.associate { (chapters, manga) ->
+                manga.toModel() to chapters.mapNotNull { entry ->
+                    chapterRepository.getChapterById(entry.id)?.takeIf { it.mangaId == manga.id }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            acknowledgeEntries(entries)
+            resolved
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Leave the persisted snapshot available for the next reader exit.
+            logcat(LogPriority.ERROR, e)
+            emptyMap()
+        }
+    }
+
     @Synchronized
-    fun getPendingChapters(): Map<Manga, List<Chapter>> {
-        val entries = decodeAll()
+    private fun snapshotEntries(): List<Entry> = decodeAll()
+
+    @Synchronized
+    private fun acknowledgeEntries(entries: List<Entry>) {
+        val acknowledged = entries.associate { it.manga.id to it.chapters.map(ChapterEntry::id).toSet() }
+        val remaining = decodeAll().mapNotNull { entry ->
+            val ids = acknowledged[entry.manga.id].orEmpty()
+            entry.copy(chapters = entry.chapters.filterNot { it.id in ids }).takeIf { it.chapters.isNotEmpty() }
+        }
         preferences.edit {
             clear()
+            remaining.forEach { putString(it.manga.id.toString(), json.encodeToString(it)) }
         }
         lastAddedEntry = null
-
-        return entries.associate { (chapters, manga) ->
-            manga.toModel() to chapters.map { it.toModel() }
-        }
     }
 
     /**
@@ -141,16 +174,6 @@ class DownloadPendingDeleter(
         title = title,
         source = source,
         id = id,
-    )
-
-    /**
-     * Returns a chapter model from a chapter entry.
-     */
-    private fun ChapterEntry.toModel() = Chapter.create().copy(
-        id = id,
-        url = url,
-        name = name,
-        scanlator = scanlator,
     )
 
     /**

@@ -230,7 +230,6 @@ class BackupRestorer(
         )
     }
 
-
     private fun writeErrorLog(): File {
         try {
             if (errors.isNotEmpty()) {

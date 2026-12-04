@@ -18,8 +18,8 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.jsoup.Jsoup
 import java.time.Instant
 import java.time.LocalDateTime
@@ -66,8 +66,20 @@ class FourKhdSource(
         parsePage(getClient().getPosts(page = page, orderBy = "date").getOrThrow())
     }
 
-    override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult = withContext(Dispatchers.IO) {
-        parsePage(getClient().getPosts(page = page, orderBy = "date", search = query.takeIf { it.isNotBlank() }).getOrThrow())
+    override suspend fun fetchSearchComics(
+        page: Int,
+        query: String,
+        filters: FilterList,
+    ): AlignedPageResult = withContext(Dispatchers.IO) {
+        parsePage(
+            getClient().getPosts(
+                page = page,
+                orderBy = "date",
+                search = query.takeIf {
+                    it.isNotBlank()
+                },
+            ).getOrThrow(),
+        )
     }
 
     override suspend fun fetchMangaDetails(comicId: String): SManga = withContext(Dispatchers.IO) {

@@ -19,15 +19,19 @@ import eu.kanade.tachiyomi.util.system.networkStateFlow
 import eu.kanade.tachiyomi.util.system.notificationBuilder
 import eu.kanade.tachiyomi.util.system.setForegroundSafely
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combineTransform
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.isActive
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.i18n.R
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * This worker is used to manage the downloader. The system can decide to stop the worker, in
@@ -62,48 +66,41 @@ class DownloadJob(context: Context, workerParams: WorkerParameters) : CoroutineW
     }
 
     override suspend fun doWork(): Result {
-        var networkCheck = checkNetworkState(
+        val initialNetworkWarning = networkWarning(
             applicationContext.activeNetworkState(),
             downloadPreferences.downloadOnlyOverWifi.get(),
         )
-        var active = networkCheck && downloadManager.downloaderStart()
+        if (initialNetworkWarning != null) return Result.failure()
+        val workerContext = currentCoroutineContext()
+        val token = downloadManager.downloaderStart { !isStopped && workerContext.isActive } ?: return Result.failure()
 
-        if (!active) {
-            return Result.failure()
-        }
-
-        setForegroundSafely()
-
-        coroutineScope {
-            combineTransform(
-                applicationContext.networkStateFlow(),
-                downloadPreferences.downloadOnlyOverWifi.changes(),
-                transform = { a, b -> emit(checkNetworkState(a, b)) },
+        try {
+            setForegroundSafely()
+            awaitDownloadCompletion(
+                networkState = combineTransform(
+                    applicationContext.networkStateFlow(),
+                    downloadPreferences.downloadOnlyOverWifi.changes(),
+                    transform = { state, requireWifi ->
+                        val warning = networkWarning(state, requireWifi)
+                        if (warning != null) downloadManager.downloaderStop(token, warning)
+                        emit(warning == null)
+                    },
+                ),
+                isRunning = { !isStopped && downloadManager.downloaderIsRunning(token) },
             )
-                .onEach { networkCheck = it }
-                .launchIn(this)
-        }
-
-        // Keep the worker running when needed
-        while (active) {
-            active = !isStopped && downloadManager.isRunning && networkCheck
+        } finally {
+            // Never cancel unique work here: a replacement may already be enqueued or running.
+            downloadManager.downloaderStop(token)
         }
 
         return Result.success()
     }
 
-    private fun checkNetworkState(state: NetworkState, requireWifi: Boolean): Boolean {
-        return if (state.isOnline) {
-            val noWifi = requireWifi && !state.isWifi
-            if (noWifi) {
-                downloadManager.downloaderStop(
-                    applicationContext.getString(R.string.download_notifier_text_only_wifi),
-                )
-            }
-            !noWifi
-        } else {
-            downloadManager.downloaderStop(applicationContext.getString(R.string.download_notifier_no_network))
-            false
+    private fun networkWarning(state: NetworkState, requireWifi: Boolean): String? {
+        return when {
+            !state.isOnline -> applicationContext.getString(R.string.download_notifier_no_network)
+            requireWifi && !state.isWifi -> applicationContext.getString(R.string.download_notifier_text_only_wifi)
+            else -> null
         }
     }
 
@@ -135,6 +132,20 @@ class DownloadJob(context: Context, workerParams: WorkerParameters) : CoroutineW
                 .getWorkInfosForUniqueWorkLiveData(TAG)
                 .asFlow()
                 .map { list -> list.count { it.state == WorkInfo.State.RUNNING } == 1 }
+        }
+    }
+}
+
+internal suspend fun awaitDownloadCompletion(networkState: Flow<Boolean>, isRunning: () -> Boolean) {
+    coroutineScope {
+        val networkAvailable = AtomicBoolean(true)
+        val networkJob = networkState.onEach { networkAvailable.set(it) }.launchIn(this)
+        try {
+            while (networkAvailable.get() && isRunning()) {
+                delay(100)
+            }
+        } finally {
+            networkJob.cancel()
         }
     }
 }

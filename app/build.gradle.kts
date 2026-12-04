@@ -118,6 +118,11 @@ android {
     }
 
     sourceSets {
+        if (Config.enableUpdater) {
+            buildTypes.forEach { buildType ->
+                getByName(buildType.name).manifest.srcFile("src/updater/AndroidManifest.xml")
+            }
+        }
         getByName("nightly").res.directories.add("src/debug/res")
         getByName("benchmark").res.directories.add("src/debug/res")
     }
@@ -344,6 +349,7 @@ dependencies {
     implementation(libs.leakCanary.plumber)
 
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.sqldelight.sqliteDriver)
 }
 
 val latestCommitCount = getLatestCommitCount()

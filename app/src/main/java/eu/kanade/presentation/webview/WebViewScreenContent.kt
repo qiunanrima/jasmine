@@ -3,6 +3,7 @@ package eu.kanade.presentation.webview
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.os.Message
+import android.view.ViewGroup
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebResourceRequest
@@ -63,6 +64,24 @@ class WebViewWindow(webContent: WebContent, val navigator: WebViewNavigator) {
         private set
     var webView: WebView? = null
 
+    fun destroy() {
+        webView?.let { view ->
+            webView = null
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.stopLoading()
+            view.webChromeClient = null
+            view.destroy()
+        }
+    }
+
+    internal fun onRelease(screenActive: Boolean, onStack: Boolean) {
+        if (!screenActive || !onStack) {
+            destroy()
+        } else {
+            state.content = WebContent.NavigatorOnly
+        }
+    }
+
     constructor(popupMessage: Message, navigator: WebViewNavigator) : this(WebContent.NavigatorOnly, navigator) {
         this.popupMessage = popupMessage
     }
@@ -103,7 +122,10 @@ fun WebViewScreenContent(
     var isActive by remember { mutableStateOf(true) }
 
     DisposableEffect(Unit) {
-        onDispose { isActive = false }
+        onDispose {
+            isActive = false
+            windowStack.items.forEach { it.destroy() }
+        }
     }
 
     val webClient = remember {
@@ -346,18 +368,9 @@ fun WebViewScreenContent(
 
                     webView.setUserAgent(headers["user-agent"] ?: defaultUserAgentProvider())
                 },
-                onDispose = { webView ->
-                    val window = windowStack.items.find { it.webView == webView }
-                    if (window == null) {
-                        // If we couldn't find any window on the stack that owns this WebView, it means that we can
-                        // safely dispose of it because the window containing it has been closed.
-                        webView.destroy()
-                    } else {
-                        // The composable is being disposed but the WebView object is not.
-                        // When the WebView element is recomposed, we will want the WebView to resume from its state
-                        // before it was unmounted, we won't want it to reset back to its original target.
-                        window.state.content = WebContent.NavigatorOnly
-                    }
+                onDispose = {
+                    // Use the captured owner even if it has already been popped.
+                    currentWindow.onRelease(isActive, currentWindow in windowStack.items)
                 },
                 client = webClient,
                 chromeClient = webChromeClient,

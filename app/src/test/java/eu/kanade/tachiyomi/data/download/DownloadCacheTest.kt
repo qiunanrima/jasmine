@@ -1,0 +1,164 @@
+package eu.kanade.tachiyomi.data.download
+
+import android.content.Context
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.domain.storage.service.StorageManager
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+class DownloadCacheTest {
+    @TempDir
+    lateinit var cacheDirectory: File
+
+    @Test
+    fun `invalidating active indexing waits for cancellation and immediately rebuilds`() = runBlocking {
+        val firstStarted = CompletableDeferred<Unit>()
+        val firstCancelled = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val finishSecond = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val sourceManager = mockk<SourceManager> {
+            coEvery { getOnlineSources() } coAnswers {
+                if (calls.incrementAndGet() == 1) {
+                    firstStarted.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        firstCancelled.complete(Unit)
+                    }
+                } else {
+                    secondStarted.complete(Unit)
+                    finishSecond.await()
+                    emptyList()
+                }
+            }
+            coEvery { getStubSources() } returns emptyList()
+        }
+        val context = mockk<Context> { every { cacheDir } returns cacheDirectory }
+        val storageManager = mockk<StorageManager> {
+            every { getDownloadsDirectory() } returns null
+            every { changes } returns MutableSharedFlow<Unit>()
+        }
+        val cache = DownloadCache(context, mockk(), sourceManager, storageManager)
+        try {
+            withTimeout(5_000) {
+                cache.getTotalDownloadCount()
+                firstStarted.await()
+                cache.invalidateCache()
+                secondStarted.await()
+
+                assertTrue(firstCancelled.isCompleted)
+                assertEquals(0L, cache.field("lastRenew"))
+                finishSecond.complete(Unit)
+                (cache.field("renewalJob") as Job).join()
+                assertTrue((cache.field("lastRenew") as Long) > 0L)
+                cache.getTotalDownloadCount()
+                assertEquals(2, calls.get())
+            }
+        } finally {
+            (cache.field("scope") as CoroutineScope).cancel()
+        }
+    }
+
+    private fun DownloadCache.field(name: String): Any? =
+        DownloadCache::class.java.getDeclaredField(name).apply { isAccessible = true }.get(this)
+
+    @Test
+    fun `invalidation prevents pending disk writer and start notification from restoring stale cache`() = runBlocking {
+        val rebuilding = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val sources = mockk<SourceManager> {
+            coEvery { getOnlineSources() } coAnswers {
+                if (calls.incrementAndGet() > 1) {
+                    rebuilding.complete(Unit)
+                    finish.await()
+                }
+                emptyList()
+            }
+            coEvery { getStubSources() } returns emptyList()
+        }
+        val context = mockk<Context> { every { cacheDir } returns cacheDirectory }
+        val storage = mockk<StorageManager> {
+            every { getDownloadsDirectory() } returns null
+            every { changes } returns MutableSharedFlow<Unit>()
+        }
+        val cache = DownloadCache(context, mockk(), sources, storage)
+        try {
+            cache.getTotalDownloadCount()
+            withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
+            val pendingWrite = cache.field("updateDiskCacheJob") as Job
+            cache.invalidateCache()
+            withTimeout(5_000) { rebuilding.await() }
+            withTimeout(5_000) { pendingWrite.join() }
+            // Longer than the production disk-write debounce, while the new scan remains suspended.
+            delay(1_200)
+            assertFalse(File(cacheDirectory, "dl_index_cache_v3").exists())
+            assertEquals(0L, cache.field("lastRenew"))
+            finish.complete(Unit)
+            withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
+            withTimeout(5_000) { (cache.field("updateDiskCacheJob") as Job).join() }
+            assertTrue(File(cacheDirectory, "dl_index_cache_v3").exists())
+        } finally {
+            (cache.field("scope") as CoroutineScope).cancel()
+        }
+    }
+
+    @Test
+    fun `repeated invalidation waits for noncancellable old scan without committing old generation`() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val sources = mockk<SourceManager> {
+            coEvery { getOnlineSources() } coAnswers {
+                if (calls.incrementAndGet() == 1) {
+                    entered.complete(Unit)
+                    withContext(NonCancellable) { release.await() }
+                }
+                emptyList()
+            }
+            coEvery { getStubSources() } returns emptyList()
+        }
+        val context = mockk<Context> { every { cacheDir } returns cacheDirectory }
+        val storage = mockk<StorageManager> {
+            every { getDownloadsDirectory() } returns null
+            every { changes } returns MutableSharedFlow<Unit>()
+        }
+        val cache = DownloadCache(context, mockk(), sources, storage)
+        try {
+            cache.getTotalDownloadCount()
+            withTimeout(5_000) { entered.await() }
+            val first = cache.field("renewalJob") as Job
+            cache.invalidateCache()
+            cache.invalidateCache()
+            assertEquals(0L, cache.field("lastRenew"))
+            release.complete(Unit)
+            withTimeout(5_000) { first.join() }
+            withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
+            assertTrue((cache.field("lastRenew") as Long) > 0)
+            assertEquals(2, calls.get())
+        } finally {
+            release.complete(Unit)
+            (cache.field("scope") as CoroutineScope).cancel()
+        }
+    }
+}

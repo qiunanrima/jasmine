@@ -1,0 +1,2739 @@
+diff --git a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/download/DownloadResult.java b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/download/DownloadResult.java
+index 6b4d7543deda11b91cf0c6a66e0d75d72ef0278f..9d565981d36c1e439597b00e1eab23cd5d3c4939 100644
+--- a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/download/DownloadResult.java
++++ b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/download/DownloadResult.java
+@@ -16,10 +16,17 @@ import java.util.Map;
+ public final class DownloadResult {
+     private final List<Path> successfulFiles;
+     private final Map<JmImage, Exception> failedTasks;
++    private final Map<String, Exception> failedPhotos;
+ 
+     public DownloadResult(List<Path> successfulFiles, Map<JmImage, Exception> failedTasks) {
+-        this.successfulFiles = Collections.unmodifiableList(successfulFiles);
+-        this.failedTasks = Collections.unmodifiableMap(failedTasks);
++        this(successfulFiles, failedTasks, Collections.emptyMap());
++    }
++
++    public DownloadResult(List<Path> successfulFiles, Map<JmImage, Exception> failedTasks,
++                          Map<String, Exception> failedPhotos) {
++        this.successfulFiles = List.copyOf(successfulFiles);
++        this.failedTasks = Map.copyOf(failedTasks);
++        this.failedPhotos = Map.copyOf(failedPhotos);
+     }
+ 
+     /**
+@@ -37,13 +44,18 @@ public final class DownloadResult {
+         return failedTasks;
+     }
+ 
++    /** Chapter IDs whose metadata could not be fetched, before any images could be scheduled. */
++    public Map<String, Exception> getFailedPhotos() {
++        return failedPhotos;
++    }
++
+     /**
+      * 检查是否所有任务都已成功
+      *
+      * @return 如果没有失败的任务，则返回 true
+      */
+     public boolean isAllSuccess() {
+-        return failedTasks.isEmpty();
++        return failedTasks.isEmpty() && failedPhotos.isEmpty();
+     }
+ 
+     @Override
+@@ -51,6 +63,7 @@ public final class DownloadResult {
+         return "DownloadResult{" +
+                 "successfulFiles=" + successfulFiles +
+                 ", failedTasks=" + failedTasks +
++                ", failedPhotos=" + failedPhotos +
+                 '}';
+     }
+ }
+diff --git a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/exception/ResponseException.java b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/exception/ResponseException.java
+index 75c13ca658bda2ffdbe61886a1ad5e3a296e8a8d..8c6282f32bdfe233ec5e1372080e9d1b2775c706 100644
+--- a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/exception/ResponseException.java
++++ b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/exception/ResponseException.java
+@@ -10,20 +10,28 @@ package io.github.jukomu.jmcomic.api.exception;
+ public class ResponseException extends JmComicException {
+ 
+     private final int errorCode; // 可选的错误码
++    private final int httpCode;
+ 
+     public ResponseException(String message) {
+         super(message);
+         this.errorCode = -1; // -1 表示没有特定的错误码
++        this.httpCode = -1;
+     }
+ 
+     public ResponseException(String message, Throwable cause) {
+         super(message, cause);
+         this.errorCode = -1; // -1 表示没有特定的错误码
++        this.httpCode = -1;
+     }
+ 
+     public ResponseException(String message, int errorCode) {
++        this(message, errorCode, -1);
++    }
++
++    public ResponseException(String message, int errorCode, int httpCode) {
+         super(message);
+         this.errorCode = errorCode;
++        this.httpCode = httpCode;
+     }
+ 
+     /**
+@@ -34,4 +42,9 @@ public class ResponseException extends JmComicException {
+     public int getErrorCode() {
+         return errorCode;
+     }
++
++    /** HTTP status, separately from an API business error; -1 when unavailable. */
++    public int getHttpCode() {
++        return httpCode;
++    }
+ }
+diff --git a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/model/JmImage.java b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/model/JmImage.java
+index 6cf9e45a75673cbc210324379dedbfd26f017d3b..da3ad484f52c8125e616caabbf0f6ed797903195 100644
+--- a/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/model/JmImage.java
++++ b/jmcomic-api/src/main/java/io/github/jukomu/jmcomic/api/model/JmImage.java
+@@ -127,7 +127,12 @@ public record JmImage(
+      * @return 如果是.gif则为true，否则为false
+      */
+     public boolean isGif() {
+-        return filename.toLowerCase().endsWith(".gif");
++        return getFilename().toLowerCase(java.util.Locale.ROOT).endsWith(".gif");
++    }
++
++    /** Images created from a plain URL carry no scrambling metadata. */
++    public boolean isRawImage() {
++        return (photoId == null || photoId.isBlank()) && (scrambleId == null || scrambleId.isBlank());
+     }
+ 
+     /**
+diff --git a/jmcomic-core/build.gradle b/jmcomic-core/build.gradle
+index d421d5234d308aa8a344d3b0f39a5eed6590e15b..d196c1ef7b02ed7cd2674932bacc4007d3a4bd45 100644
+--- a/jmcomic-core/build.gradle
++++ b/jmcomic-core/build.gradle
+@@ -1,3 +1,6 @@
++import org.gradle.api.attributes.java.TargetJvmEnvironment
++import org.gradle.api.artifacts.result.UnresolvedDependencyResult
++
+ dependencies {
+     api project(':jmcomic-api')
+ 
+@@ -11,7 +14,8 @@ dependencies {
+     // JMComic 核心依赖
+     api 'org.apache.commons:commons-lang3:3.16.0'
+     api 'org.jsoup:jsoup:1.17.2'
+-    api 'io.github.darkxanter:webp-imageio:0.3.3'
++    // ImageIO's WebP provider is needed only by the default JVM artifact.
++    runtimeOnly 'io.github.darkxanter:webp-imageio:0.3.3'
+     api 'org.slf4j:slf4j-api:2.0.12'
+ 
+     testImplementation 'org.slf4j:slf4j-simple:2.0.12'
+@@ -19,3 +23,88 @@ dependencies {
+     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+     testImplementation 'com.squareup.okhttp3:mockwebserver3:5.5.0'
+ }
++
++def awtClasses = 'io/github/jukomu/jmcomic/core/image/AwtImageProcessor*.class'
++
++def androidJar = tasks.register('androidJar', Jar) {
++    archiveClassifier = 'android'
++    from sourceSets.main.output
++    exclude awtClasses
++}
++
++def androidApiElements = configurations.create('androidApiElements') {
++    canBeConsumed = true
++    canBeResolved = false
++    extendsFrom configurations.api
++    outgoing.artifact(androidJar)
++}
++
++def androidRuntimeElements = configurations.create('androidRuntimeElements') {
++    canBeConsumed = true
++    canBeResolved = false
++    // implementation includes api, but deliberately excludes JVM runtimeOnly.
++    extendsFrom configurations.implementation
++    outgoing.artifact(androidJar)
++}
++
++def androidRuntimeClasspath = configurations.create('androidRuntimeClasspath') {
++    canBeConsumed = false
++    canBeResolved = true
++    extendsFrom androidRuntimeElements
++}
++
++// Copy after plugin configuration so Kotlin and composite-build attributes are
++// retained. Only the target environment differs from the default JVM variants.
++afterEvaluate {
++    [
++        [configurations.apiElements, androidApiElements],
++        [configurations.runtimeElements, androidRuntimeElements],
++        [configurations.runtimeElements, androidRuntimeClasspath],
++    ].each { pair ->
++        def source = pair[0]
++        def target = pair[1]
++        source.attributes.keySet().each { key ->
++            target.attributes.attribute(key, source.attributes.getAttribute(key))
++        }
++        target.attributes.attribute(
++            TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE,
++            objects.named(TargetJvmEnvironment, TargetJvmEnvironment.ANDROID),
++        )
++    }
++}
++
++tasks.register('checkAndroidImageBoundary') {
++    group = 'verification'
++    description = 'Checks that Android excludes AWT and WebP while the JVM artifact retains them.'
++    dependsOn androidJar, tasks.named('jar')
++
++    doLast {
++        def containsAwt = { archive ->
++            !zipTree(archive).matching { include awtClasses }.files.empty
++        }
++        if (containsAwt(androidJar.get().archiveFile.get().asFile)) {
++            throw new GradleException('Android core JAR contains AwtImageProcessor.')
++        }
++        if (!containsAwt(tasks.named('jar', Jar).get().archiveFile.get().asFile)) {
++            throw new GradleException('Default JVM core JAR is missing AwtImageProcessor.')
++        }
++
++        def containsWebp = { configuration ->
++            def resolution = configuration.incoming.resolutionResult
++            def unresolved = resolution.allDependencies.find { it instanceof UnresolvedDependencyResult }
++            if (unresolved != null) {
++                throw new GradleException("Could not resolve ${configuration.name}.", unresolved.failure)
++            }
++            resolution.allComponents.any { component ->
++                component.moduleVersion?.group == 'io.github.darkxanter' &&
++                    component.moduleVersion?.name == 'webp-imageio'
++            }
++        }
++        if (containsWebp(androidRuntimeClasspath)) {
++            throw new GradleException('Android runtime includes desktop webp-imageio.')
++        }
++        if (!containsWebp(configurations.runtimeClasspath)) {
++            throw new GradleException('Default JVM runtime is missing webp-imageio.')
++        }
++    }
++}
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
+index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..6746c5c2a780c15600e3b38d3dcf4ea17e327232 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
+@@ -71,6 +71,9 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+     protected final CookieManager cookieManager;
+     protected final JmDomainManager domainManager;
+     protected final CachePool<CacheKey, Object> cachePool;
++    // Unique even when several clients share the same configuration/cache pool.
++    private String cacheScope = java.util.UUID.randomUUID().toString();
++    private long sessionGeneration;
+     private final JmClientInitializer initializer;
+     private final boolean isExternalExecutor;
+     private final int resolvedPoolSize;
+@@ -321,14 +324,14 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * value -> 失败计数，0 表示正常，-1 表示不可达
+      */
+     public Map<String, Integer> getDomainStates() {
+-        Map<String, Integer> domainStates = Map.copyOf(this.domainManager.getDomainStates());
++        Map<String, Integer> domainStates = new HashMap<>(this.domainManager.getDomainStates());
+         boolean allDeadFallback = this.domainManager.isAllDeadFallback();
+         if (allDeadFallback) {
+             for (Map.Entry<String, Integer> entry : domainStates.entrySet()) {
+                 entry.setValue(-1);
+             }
+         }
+-        return domainStates;
++        return Map.copyOf(domainStates);
+     }
+ 
+     /**
+@@ -433,7 +436,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+             jmResponse.requireSuccess();
+             byte[] content = jmResponse.getContent();
+             // 如果是.gif，不进行解密（GIF 图片未经过禁漫加密）
+-            if (image.isGif()) {
++            if (image.isGif() || image.isRawImage()) {
+                 return content;
+             }
+             // 对图片进行解密（禁漫图片使用异或/位移等算法加密）
+@@ -525,7 +528,9 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+ 
+     @Override
+     public void downloadImage(String imageUrl, Path path) throws IOException {
+-        JmImage jmImage = new JmImage("", "", "", imageUrl, "", 0);
++        List<String> segments = HttpUrl.get(imageUrl).pathSegments();
++        String filename = segments.get(segments.size() - 1);
++        JmImage jmImage = new JmImage("", "", filename.isEmpty() ? "image" : filename, imageUrl, "", 0);
+         downloadImage(jmImage, path);
+     }
+ 
+@@ -775,6 +780,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+ 
+         // 谁先完成先处理谁 —— 边拉章节边提交图片任务
+         ConcurrentHashMap<JmImage, Exception> allFailedTasks = new ConcurrentHashMap<>();
++        Map<String, Exception> failedPhotos = new HashMap<>();
+         List<CompletableFuture<Path>> imageFutures = new ArrayList<>();
+         AtomicInteger totalImages = new AtomicInteger(0);
+         AtomicInteger completedImages = new AtomicInteger(0);
+@@ -792,20 +798,27 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 break;
+             }
+ 
+-            String photoId = futureToPhotoId.get(future);
++            String photoId = futureToPhotoId.remove(future);
+             JmPhoto fullPhoto;
+             try {
+                 fullPhoto = future.get();
+             } catch (InterruptedException e) {
++                failedPhotos.put(photoId, e);
+                 Thread.currentThread().interrupt();
+                 break;
+             } catch (ExecutionException e) {
++                failedPhotos.put(photoId, new Exception("Failed to fetch chapter " + photoId, e.getCause()));
++                failedPhotosCount.incrementAndGet();
+                 JmPhotoMeta failedMeta = photoMetaMap.get(photoId);
+                 logger.error("下载章节 '{}' (ID: {}) 失败: {}",
+                         failedMeta != null ? failedMeta.getTitle() : "?",
+                         photoId,
+                         e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                 continue;
++            } catch (CancellationException e) {
++                failedPhotos.put(photoId, e);
++                failedPhotosCount.incrementAndGet();
++                continue;
+             }
+ 
+             // 该章节获取成功，立即提交其图片任务
+@@ -848,6 +861,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+             }
+         }
+ 
++        recordInterruptedPhotos(futureToPhotoId, failedPhotos);
+         // 等所有图片下完
+         try {
+             CompletableFuture.allOf(imageFutures.toArray(new CompletableFuture[0])).join();
+@@ -860,7 +874,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 .map(CompletableFuture::join)
+                 .collect(Collectors.toList());
+ 
+-        DownloadResult downloadResult = new DownloadResult(allSuccessfulFiles, allFailedTasks);
++        DownloadResult downloadResult = new DownloadResult(allSuccessfulFiles, allFailedTasks, failedPhotos);
+         logger.info("本子 {} 下载完成. 成功图片数: {}, 失败图片数: {}",
+                 album.getTitle(), downloadResult.getSuccessfulFiles().size(), downloadResult.getFailedTasks().size());
+         return downloadResult;
+@@ -889,6 +903,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+ 
+         // 谁先完成先处理谁 —— 边拉章节边提交图片任务
+         ConcurrentHashMap<JmImage, Exception> allFailedTasks = new ConcurrentHashMap<>();
++        Map<String, Exception> failedPhotos = new HashMap<>();
+         List<CompletableFuture<Path>> imageFutures = new ArrayList<>();
+ 
+         for (int i = 0; i < totalPhotos; i++) {
+@@ -901,20 +916,25 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 break;
+             }
+ 
+-            String photoId = futureToPhotoId.get(future);
++            String photoId = futureToPhotoId.remove(future);
+             JmPhoto fullPhoto;
+             try {
+                 fullPhoto = future.get();
+             } catch (InterruptedException e) {
++                failedPhotos.put(photoId, e);
+                 Thread.currentThread().interrupt();
+                 break;
+             } catch (ExecutionException e) {
++                failedPhotos.put(photoId, new Exception("Failed to fetch chapter " + photoId, e.getCause()));
+                 JmPhotoMeta failedMeta = photoMetaMap.get(photoId);
+                 logger.error("下载章节 '{}' (ID: {}) 失败: {}",
+                         failedMeta != null ? failedMeta.getTitle() : "?",
+                         photoId,
+                         e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                 continue;
++            } catch (CancellationException e) {
++                failedPhotos.put(photoId, e);
++                continue;
+             }
+ 
+             // 该章节获取成功，立即提交其图片任务
+@@ -933,6 +953,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+             }
+         }
+ 
++        recordInterruptedPhotos(futureToPhotoId, failedPhotos);
+         // 等所有图片下完
+         try {
+             CompletableFuture.allOf(imageFutures.toArray(new CompletableFuture[0])).join();
+@@ -945,12 +966,21 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 .map(CompletableFuture::join)
+                 .collect(Collectors.toList());
+ 
+-        DownloadResult downloadResult = new DownloadResult(allSuccessfulFiles, allFailedTasks);
++        DownloadResult downloadResult = new DownloadResult(allSuccessfulFiles, allFailedTasks, failedPhotos);
+         logger.info("本子 {} 下载完成. 成功图片数: {}, 失败图片数: {}",
+                 album.getTitle(), downloadResult.getSuccessfulFiles().size(), downloadResult.getFailedTasks().size());
+         return downloadResult;
+     }
+ 
++    private static void recordInterruptedPhotos(Map<Future<JmPhoto>, String> pending, Map<String, Exception> failures) {
++        if (Thread.currentThread().isInterrupted()) {
++            pending.forEach((future, id) -> {
++                future.cancel(true);
++                failures.putIfAbsent(id, new InterruptedException("Chapter download interrupted: " + id));
++            });
++        }
++    }
++
+     // == DownloadRequest 入口 ==
+ 
+     @Override
+@@ -1094,7 +1124,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @return 通用禁漫响应类
+      */
+     public JmResponse executeRequest(Request request) throws ResponseException, NetworkException {
+-        try (Response response = httpClient.newCall(request).execute()) {
++        OkHttpClient requestClient;
++        synchronized (this) {
++            long generation = sessionGeneration;
++            CookieJar delegate = httpClient.cookieJar();
++            // BridgeInterceptor writes response cookies before execute() returns.
++            // Fence both loading and saving, not merely the later parsed response.
++            CookieJar guarded = new CookieJar() {
++                @Override
++                public List<Cookie> loadForRequest(HttpUrl url) {
++                    synchronized (AbstractJmClient.this) {
++                        return generation == sessionGeneration ? delegate.loadForRequest(url) : List.of();
++                    }
++                }
++
++                @Override
++                public void saveFromResponse(HttpUrl url, List<Cookie> cookies) {
++                    synchronized (AbstractJmClient.this) {
++                        if (generation == sessionGeneration) delegate.saveFromResponse(url, cookies);
++                    }
++                }
++            };
++            requestClient = httpClient.newBuilder().cookieJar(guarded).build();
++        }
++        try (Response response = requestClient.newCall(request).execute()) {
+             String dateHeader = response.header("Date");
+             if (dateHeader != null) {
+                 try {
+@@ -1138,18 +1191,16 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @param userId        用户ID
+      * @param cookieStrings Cookie 列表
+      */
+-    public void restoreSession(String username, String userId, List<String> cookieStrings) {
++    public synchronized void restoreSession(String username, String userId, List<String> cookieStrings) {
++        clearLoginSession();
+         this.loggedInUserName = username;
+         this.loggedInUserId = userId;
+-        if (cookieStrings != null && this.cookieManager != null && this.cookieManager.getCookieStore() != null) {
+-            for (String c : cookieStrings) {
+-                try {
+-                    List<java.net.HttpCookie> parsed = java.net.HttpCookie.parse(c);
+-                    for (java.net.HttpCookie cookie : parsed) {
+-                        this.cookieManager.getCookieStore().add(null, cookie);
+-                    }
+-                } catch (Exception ignored) {}
+-            }
++        String restoredHost = io.github.jukomu.jmcomic.core.net.SessionCookies.restore(cookieManager, cookieStrings);
++        if (restoredHost != null) {
++            // Validate persisted data before using it as a request host.
++            try {
++                this.loginHost = new HttpUrl.Builder().scheme("https").host(restoredHost).build().host();
++            } catch (IllegalArgumentException ignored) {}
+         }
+     }
+ 
+@@ -1158,14 +1209,8 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      *
+      * @return Cookie 字符串列表
+      */
+-    public List<String> extractCookies() {
+-        List<String> list = new ArrayList<>();
+-        if (this.cookieManager != null && this.cookieManager.getCookieStore() != null) {
+-            for (java.net.HttpCookie cookie : this.cookieManager.getCookieStore().getCookies()) {
+-                list.add(cookie.toString());
+-            }
+-        }
+-        return list;
++    public synchronized List<String> extractCookies() {
++        return io.github.jukomu.jmcomic.core.net.SessionCookies.extract(cookieManager, loginHost);
+     }
+ 
+     /**
+@@ -1225,10 +1270,14 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+     /**
+      * 清除登录会话缓存
+      */
+-    public void clearLoginSession() {
++    public synchronized void clearLoginSession() {
++        sessionGeneration++;
++        invalidateUserCaches();
+         this.loggedInUserName = null;
+         this.loggedInUserId = null;
+         this.encryptedPassword = null;
++        this.loginHost = JmConstants.PLACEHOLDER_HOST;
++        this.cookieManager.getCookieStore().removeAll();
+     }
+ 
+     /**
+@@ -1262,7 +1311,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+     }
+ 
+     protected Request.Builder getPostRequestBuilder(HttpUrl url, RequestBody requestBody) {
+-        return new Request.Builder().url(url).post(requestBody);
++        // OkHttp may follow 503 Retry-After: 0 or 307/308 even when connection
++        // retries are disabled. Mark writes one-shot at the transport boundary.
++        RequestBody oneShot = new RequestBody() {
++            @Override
++            public okhttp3.MediaType contentType() {
++                return requestBody.contentType();
++            }
++
++            @Override
++            public long contentLength() throws IOException {
++                return requestBody.contentLength();
++            }
++
++            @Override
++            public void writeTo(okio.BufferedSink sink) throws IOException {
++                requestBody.writeTo(sink);
++            }
++
++            @Override
++            public boolean isOneShot() {
++                return true;
++            }
++        };
++        return new Request.Builder().url(url).post(oneShot);
+     }
+ 
+     /**
+@@ -1297,6 +1369,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+ 
+     // == 缓存辅助方法 ==
+ 
++    /** Capture before starting a request, and use the same scope when publishing its result. */
++    protected synchronized String captureCacheScope() {
++        return cacheScope;
++    }
++
++    protected synchronized long captureSessionGeneration() {
++        return sessionGeneration;
++    }
++
++    /** Invalidates both existing entries and writes from requests already in flight. */
++    protected synchronized void invalidateUserCaches() {
++        cacheScope = java.util.UUID.randomUUID().toString();
++    }
++
++    private synchronized Object getScopedCache(Class<?> type, String id, String scope) {
++        return cacheScope.equals(scope) ? cachePool.get(CacheKey.of(type, scope + "/" + id)) : null;
++    }
++
++    private synchronized void putScopedCache(Class<?> type, String id, Object value, String scope) {
++        if (cacheScope.equals(scope)) {
++            cachePool.put(CacheKey.of(type, scope + "/" + id), value);
++        }
++    }
++
+     /**
+      * 获取本子缓存
+      *
+@@ -1304,7 +1400,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @return 本子详情
+      */
+     protected JmAlbum getCachedJmAlbum(String albumId) {
+-        return (JmAlbum) cachePool.get(CacheKey.of(JmAlbum.class, albumId));
++        return getCachedJmAlbum(albumId, captureCacheScope());
++    }
++
++    protected JmAlbum getCachedJmAlbum(String albumId, String scope) {
++        return (JmAlbum) getScopedCache(JmAlbum.class, albumId, scope);
+     }
+ 
+     /**
+@@ -1314,7 +1414,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @return 章节详情
+      */
+     protected JmPhoto getCachedJmPhoto(String photoId) {
+-        return (JmPhoto) cachePool.get(CacheKey.of(JmPhoto.class, photoId));
++        return getCachedJmPhoto(photoId, captureCacheScope());
++    }
++
++    protected JmPhoto getCachedJmPhoto(String photoId, String scope) {
++        return (JmPhoto) getScopedCache(JmPhoto.class, photoId, scope);
+     }
+ 
+     /**
+@@ -1323,9 +1427,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @return 收藏夹详情
+      */
+     protected JmFavoritePage getCachedJmFavoritePage(FavoriteQuery query) {
++        return getCachedJmFavoritePage(query, captureCacheScope());
++    }
++
++    protected JmFavoritePage getCachedJmFavoritePage(FavoriteQuery query, String scope) {
+         int folderId = query.getFolderId();
+         int page = query.getPage();
+-        return (JmFavoritePage) cachePool.get(CacheKey.of(JmFavoritePage.class, folderId + "/" + page));
++        return (JmFavoritePage) getScopedCache(JmFavoritePage.class, folderId + "/" + page, scope);
+     }
+ 
+     /**
+@@ -1334,7 +1442,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @param album 本子详情
+      */
+     protected void cacheJmAlbum(JmAlbum album) {
+-        cachePool.put(CacheKey.of(JmAlbum.class, album.id()), album);
++        cacheJmAlbum(album, captureCacheScope());
++    }
++
++    protected void cacheJmAlbum(JmAlbum album, String scope) {
++        putScopedCache(JmAlbum.class, album.id(), album, scope);
+     }
+ 
+     /**
+@@ -1343,7 +1455,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @param photo 章节详情
+      */
+     protected void cacheJmPhoto(JmPhoto photo) {
+-        cachePool.put(CacheKey.of(JmPhoto.class, photo.id()), photo);
++        cacheJmPhoto(photo, captureCacheScope());
++    }
++
++    protected void cacheJmPhoto(JmPhoto photo, String scope) {
++        putScopedCache(JmPhoto.class, photo.id(), photo, scope);
+     }
+ 
+     /**
+@@ -1352,9 +1468,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * @param favoritePage 收藏夹详情
+      */
+     protected void cacheJmFavoritePage(JmFavoritePage favoritePage) {
++        cacheJmFavoritePage(favoritePage, captureCacheScope());
++    }
++
++    protected void cacheJmFavoritePage(JmFavoritePage favoritePage, String scope) {
+         int folderId = favoritePage.getFolderId();
+         int currentPage = favoritePage.getCurrentPage();
+-        cachePool.put(CacheKey.of(JmFavoritePage.class, folderId + "/" + currentPage), favoritePage);
++        putScopedCache(JmFavoritePage.class, folderId + "/" + currentPage, favoritePage, scope);
+     }
+ 
+     /**
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java
+index 96e1caca0bd374688e8a3e01cdbbcec9a002a82c..bdd4cc01aa8f264b4fa14a5e40bddc3da6987df5 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java
+@@ -205,7 +205,8 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+ 
+     @Override
+     public JmAlbum getAlbum(String albumId) throws AlbumNotFoundException {
+-        JmAlbum cachedJmAlbum = getCachedJmAlbum(albumId);
++        String scope = captureCacheScope();
++        JmAlbum cachedJmAlbum = getCachedJmAlbum(albumId, scope);
+         if (cachedJmAlbum != null) {
+             return cachedJmAlbum;
+         }
+@@ -222,7 +223,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+         }
+         String decodedData = jmApiResponse.getDecodedData();
+         JmAlbum jmAlbum = ApiParser.parseAlbum(decodedData);
+-        cacheJmAlbum(jmAlbum);
++        cacheJmAlbum(jmAlbum, scope);
+         return jmAlbum;
+     }
+ 
+@@ -240,7 +241,8 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+ 
+     @Override
+     public JmPhoto getPhoto(String photoId) throws PhotoNotFoundException {
+-        JmPhoto cachedJmPhoto = getCachedJmPhoto(photoId);
++        String scope = captureCacheScope();
++        JmPhoto cachedJmPhoto = getCachedJmPhoto(photoId, scope);
+         if (cachedJmPhoto != null) {
+             return cachedJmPhoto;
+         }
+@@ -282,7 +284,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+         JmHtmlResponse jmHtmlResponse = new JmHtmlResponse(response1);
+         String scrambleId = ApiParser.parsePhotoScrambleId(jmHtmlResponse.getHtml());
+         JmPhoto jmPhoto = ApiParser.parsePhoto(photoJson, scrambleId);
+-        cacheJmPhoto(jmPhoto);
++        cacheJmPhoto(jmPhoto, scope);
+         return jmPhoto;
+ 
+     }
+@@ -309,8 +311,9 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+     }
+ 
+     public JmFavoritePage getFavorites(FavoriteQuery query, boolean useCache) {
++        String scope = captureCacheScope();
+         if (useCache) {
+-            JmFavoritePage cachedJmFavoritePage = getCachedJmFavoritePage(query);
++            JmFavoritePage cachedJmFavoritePage = getCachedJmFavoritePage(query, scope);
+             if (cachedJmFavoritePage != null) {
+                 return cachedJmFavoritePage;
+             }
+@@ -326,7 +329,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+ 
+         JmApiResponse jmApiResponse = executeGetRequest(url.build(), JmConstants.APP_TOKEN_SECRET);
+         JmFavoritePage jmFavoritePage = ApiParser.parseFavoritePage(jmApiResponse.getDecodedData(), query);
+-        cacheJmFavoritePage(jmFavoritePage);
++        cacheJmFavoritePage(jmFavoritePage, scope);
+         return jmFavoritePage;
+     }
+ 
+@@ -355,7 +358,8 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+     // == 会话管理层实现 ==
+ 
+     @Override
+-    public JmUserInfo login(String username, String password) {
++    public synchronized JmUserInfo login(String username, String password) {
++        clearLoginSession();
+         HttpUrl url = newHttpUrlBuilder().addPathSegment(JmConstants.API_LOGIN).build();
+ 
+         RequestBody formBody = new FormBody.Builder()
+@@ -667,7 +671,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+     }
+ 
+     @Override
+-    public void logout() {
++    public synchronized void logout() {
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment(JmConstants.API_MEMBER_LOGOUT)
+                 .build();
+@@ -883,7 +887,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+     }
+ 
+     @Override
+-    public void toggleAlbumFavorite(String albumId, String folderId) {
++    public synchronized void toggleAlbumFavorite(String albumId, String folderId) {
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment(JmConstants.API_FAVORITE)
+                 .build();
+@@ -913,38 +917,8 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+             throw new ParseResponseException("Failed to parse 'toggle favorite' response", e);
+         }
+ 
+-        // 更新缓存
+-        JmAlbum jmAlbum = getCachedJmAlbum(albumId);
+-        if (jmAlbum != null) {
+-            JmAlbum album = new JmAlbum(
+-                    jmAlbum.getId(),
+-                    jmAlbum.getTitle(),
+-                    jmAlbum.getDescription(),
+-                    jmAlbum.getScrambleId(),
+-                    jmAlbum.getAddTime(),
+-                    jmAlbum.getPageCount(),
+-                    jmAlbum.getLikes(),
+-                    jmAlbum.getViews(),
+-                    jmAlbum.getCommentCount(),
+-                    jmAlbum.getImage(),
+-                    jmAlbum.getCategory(),
+-                    jmAlbum.getSubCategory(),
+-                    jmAlbum.getAuthors(),
+-                    jmAlbum.getWorks(),
+-                    jmAlbum.getActors(),
+-                    jmAlbum.getTags(),
+-                    jmAlbum.getRelatedAlbums(),
+-                    jmAlbum.getPhotoMetas(),
+-                    jmAlbum.getSeriesId(),
+-                    !jmAlbum.isFavorite(),
+-                    jmAlbum.isLiked(),
+-                    jmAlbum.isAids(),
+-                    jmAlbum.getImages(),
+-                    jmAlbum.getPrice(),
+-                    jmAlbum.getPurchased()
+-            );
+-            cacheJmAlbum(album);
+-        }
++        // Refetch authoritative state; toggling a cached flag races with reads and other writes.
++        invalidateUserCaches();
+     }
+ 
+     // == 小说子系统实现 ==
+@@ -954,6 +928,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment(JmConstants.API_NOVEL_LIST)
+                 .addQueryParameter("o", order != null ? order : "")
++                .addQueryParameter("page", String.valueOf(Math.max(1, page)))
+                 .addQueryParameter("t", String.valueOf(Instant.now().getEpochSecond()))
+                 .build();
+ 
+@@ -1531,7 +1506,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+      * @param likeType 类型标识，本子传 null，小说传 "novel"
+      * @throws ResponseException 第一级校验失败（requireSuccess）或第二级业务失败时
+      */
+-    private void doToggleLike(String id, String likeType) {
++    private synchronized void doToggleLike(String id, String likeType) {
+         FormBody.Builder builder = new FormBody.Builder().add("id", id);
+         if (likeType != null) {
+             builder.add("like_type", likeType);
+@@ -1563,38 +1538,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+         }
+ 
+         if (likeType == null) {
+-            // 更新缓存
+-            JmAlbum jmAlbum = getCachedJmAlbum(id);
+-            if (jmAlbum != null) {
+-                JmAlbum album = new JmAlbum(
+-                        jmAlbum.getId(),
+-                        jmAlbum.getTitle(),
+-                        jmAlbum.getDescription(),
+-                        jmAlbum.getScrambleId(),
+-                        jmAlbum.getAddTime(),
+-                        jmAlbum.getPageCount(),
+-                        jmAlbum.getLikes(),
+-                        jmAlbum.getViews(),
+-                        jmAlbum.getCommentCount(),
+-                        jmAlbum.getImage(),
+-                        jmAlbum.getCategory(),
+-                        jmAlbum.getSubCategory(),
+-                        jmAlbum.getAuthors(),
+-                        jmAlbum.getWorks(),
+-                        jmAlbum.getActors(),
+-                        jmAlbum.getTags(),
+-                        jmAlbum.getRelatedAlbums(),
+-                        jmAlbum.getPhotoMetas(),
+-                        jmAlbum.getSeriesId(),
+-                        jmAlbum.isFavorite(),
+-                        !jmAlbum.isLiked(),
+-                        jmAlbum.isAids(),
+-                        jmAlbum.getImages(),
+-                        jmAlbum.getPrice(),
+-                        jmAlbum.getPurchased()
+-                );
+-                cacheJmAlbum(album);
+-            }
++            invalidateUserCaches();
+         }
+     }
+ 
+@@ -1605,6 +1549,7 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+      * @param secret 加密密钥
+      */
+     private JmApiResponse executeGetRequest(HttpUrl url, String secret) {
++        long generation = captureSessionGeneration();
+         String timestamp = String.valueOf(Instant.now().getEpochSecond());
+         String[] token = JmCryptoTool.generateToken(timestamp, secret, "");
+         Request request = addAppHeader(getGetRequestBuilder(url), token[0], token[1]).build();
+@@ -1613,22 +1558,79 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+             JmApiResponse jmApiResponse = new JmApiResponse(response, timestamp);
+             jmApiResponse.requireSuccess();
+             return jmApiResponse;
++        } catch (NetworkException failure) {
++            return recoverBoundGet(url, secret, generation, failure);
+         } catch (ResponseException e) {
+             // 登录状态失效
+-            if (e.getMessage().contains("請先登入會員") && StringUtils.isNotBlank(this.loggedInUserName)) {
+-                // 重置登录域名
+-                this.loginHost = JmConstants.PLACEHOLDER_HOST;
+-                login(this.loggedInUserName, decryptPasswordFromMemory());
+-                // 重试
+-                JmResponse response = executeRequest(request);
+-                JmApiResponse jmApiResponse = new JmApiResponse(response, timestamp);
+-                jmApiResponse.requireSuccess();
+-                return jmApiResponse;
++            synchronized (this) {
++                String password = decryptPasswordFromMemory();
++                if (generation == captureSessionGeneration() && e.getMessage().contains("請先登入會員")
++                        && StringUtils.isNotBlank(this.loggedInUserName) && password != null) {
++                    String username = this.loggedInUserName;
++                    login(username, password);
++                    // Login can select another node. Rebuild URL and signature, rather
++                    // than replaying the request bound to the expired login node.
++                    HttpUrl retryUrl = url.newBuilder().host(this.loginHost).build();
++                    String retryTimestamp = String.valueOf(Instant.now().getEpochSecond());
++                    String[] retryToken = JmCryptoTool.generateToken(retryTimestamp, secret, "");
++                    Request retry = addAppHeader(getGetRequestBuilder(retryUrl), retryToken[0], retryToken[1]).build();
++                    JmApiResponse result = new JmApiResponse(executeRequest(retry), retryTimestamp);
++                    result.requireSuccess();
++                    return result;
++                }
+             }
+             throw e;
+         }
+     }
+ 
++    /** Only a failed GET may establish an independent session on another configured node. */
++    private synchronized JmApiResponse recoverBoundGet(HttpUrl url, String secret, long generation, NetworkException failure) {
++        if (generation != captureSessionGeneration() || !url.host().equals(loginHost)
++                || JmConstants.PLACEHOLDER_HOST.equals(loginHost) || !isLoggedIn()) throw failure;
++        String password = decryptPasswordFromMemory();
++        if (password == null) throw failure; // Restored cookie-only sessions cannot authenticate another node.
++        String username = this.loggedInUserName;
++        for (String host : domainManager.getDomains()) {
++            if (host.equals(url.host()) || JmConstants.PLACEHOLDER_HOST.equals(host)) continue;
++            CookieManager isolatedCookies = new CookieManager(null, java.net.CookiePolicy.ACCEPT_ALL);
++            OkHttpClient.Builder builder = httpClient.newBuilder()
++                    .cookieJar(new okhttp3.java.net.cookiejar.JavaNetCookieJar(isolatedCookies))
++                    .dispatcher(new Dispatcher()).connectionPool(new ConnectionPool()).cache(null);
++            // Run before the existing retry/domain interceptor. No request on the
++            // isolated client may select another host or use the original cookie jar.
++            builder.interceptors().add(0, chain -> chain.proceed(chain.request().newBuilder()
++                    .url(chain.request().url().newBuilder().host(host).build()).build()));
++            JmDomainManager isolatedDomains = new JmDomainManager(List.of(host));
++            isolatedDomains.setInitialized(true);
++            try (JmApiClient candidate = new JmApiClient(config, builder.build(), isolatedCookies, isolatedDomains)) {
++                candidate.login(username, password);
++                HttpUrl retryUrl = url.newBuilder().host(host).build();
++                // Validate the read on the isolated session before publishing it.
++                JmApiResponse result = candidate.executeGetRequestOnce(retryUrl, secret);
++                if (generation != captureSessionGeneration()) throw failure;
++                List<String> cookies = candidate.extractCookies();
++                restoreSession(candidate.loggedInUserName, candidate.loggedInUserId, cookies);
++                this.loginHost = host;
++                this.encryptedPassword = encryptPasswordInMemory(password);
++                domainManager.reportSuccess(host);
++                return result;
++            } catch (NetworkException | ResponseException e) {
++                domainManager.reportFailure(host);
++                // Never replay the original POST; the only POST here was a fresh login.
++            }
++        }
++        throw failure;
++    }
++
++    private JmApiResponse executeGetRequestOnce(HttpUrl url, String secret) {
++        String timestamp = String.valueOf(Instant.now().getEpochSecond());
++        String[] token = JmCryptoTool.generateToken(timestamp, secret, "");
++        Request request = addAppHeader(getGetRequestBuilder(url), token[0], token[1]).build();
++        JmApiResponse result = new JmApiResponse(executeRequest(request), timestamp);
++        result.requireSuccess();
++        return result;
++    }
++
+     /**
+      * 执行 API POST 请求，用默认的 APP_TOKEN_SECRET 和 APP_VERSION 签名。
+      *
+@@ -1639,25 +1641,12 @@ public final class JmApiClient extends AbstractJmClient implements JmNovelClient
+         String timestamp = String.valueOf(Instant.now().getEpochSecond());
+         String[] token = JmCryptoTool.generateToken(timestamp, JmConstants.APP_TOKEN_SECRET, JmConstants.APP_VERSION);
+         Request request = addAppHeader(getPostRequestBuilder(url, requestBody), token[0], token[1]).build();
+-        try {
+-            JmResponse response = executeRequest(request);
+-            JmApiResponse jmApiResponse = new JmApiResponse(response, timestamp);
+-            jmApiResponse.requireSuccess();
+-            return jmApiResponse;
+-        } catch (ResponseException e) {
+-            // 登录状态失效
+-            if (e.getMessage().contains("請先登入會員") && StringUtils.isNotBlank(this.loggedInUserName)) {
+-                // 重置登录域名
+-                this.loginHost = JmConstants.PLACEHOLDER_HOST;
+-                login(this.loggedInUserName, decryptPasswordFromMemory());
+-                // 重试
+-                JmResponse response = executeRequest(request);
+-                JmApiResponse jmApiResponse = new JmApiResponse(response, timestamp);
+-                jmApiResponse.requireSuccess();
+-                return jmApiResponse;
+-            }
+-            throw e;
+-        }
++        // Writes are sent once. Authentication failures must reach the caller;
++        // automatic re-login must not implicitly replay a toggle or comment.
++        JmResponse response = executeRequest(request);
++        JmApiResponse jmApiResponse = new JmApiResponse(response, timestamp);
++        jmApiResponse.requireSuccess();
++        return jmApiResponse;
+     }
+ 
+     /**
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmHtmlClient.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmHtmlClient.java
+index 47c6abc43b5c0bfc2104adf265d756dd41feca84..7cf1241965c623a001201775cb2a85effde31f43 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmHtmlClient.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmHtmlClient.java
+@@ -88,7 +88,8 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+ 
+     @Override
+     public JmAlbum getAlbum(String albumId) throws AlbumNotFoundException {
+-        JmAlbum cachedJmAlbum = getCachedJmAlbum(albumId);
++        String scope = captureCacheScope();
++        JmAlbum cachedJmAlbum = getCachedJmAlbum(albumId, scope);
+         if (cachedJmAlbum != null) {
+             return cachedJmAlbum;
+         }
+@@ -103,7 +104,7 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+             throw new AlbumNotFoundException(albumId, e);
+         }
+         JmAlbum jmAlbum = HtmlParser.parseAlbum(jmHtmlResponse.getHtml());
+-        cacheJmAlbum(jmAlbum);
++        cacheJmAlbum(jmAlbum, scope);
+         return jmAlbum;
+ 
+     }
+@@ -115,7 +116,8 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+ 
+     @Override
+     public JmPhoto getPhoto(String photoId) throws PhotoNotFoundException {
+-        JmPhoto cachedJmPhoto = getCachedJmPhoto(photoId);
++        String scope = captureCacheScope();
++        JmPhoto cachedJmPhoto = getCachedJmPhoto(photoId, scope);
+         if (cachedJmPhoto != null) {
+             return cachedJmPhoto;
+         }
+@@ -130,7 +132,7 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+             throw new PhotoNotFoundException(photoId, e);
+         }
+         JmPhoto jmPhoto = HtmlParser.parsePhoto(jmHtmlResponse.getHtml());
+-        cacheJmPhoto(jmPhoto);
++        cacheJmPhoto(jmPhoto, scope);
+         return jmPhoto;
+ 
+     }
+@@ -183,7 +185,8 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+ 
+     @Override
+     public JmFavoritePage getFavorites(FavoriteQuery query) {
+-        JmFavoritePage cachedJmFavoritePage = getCachedJmFavoritePage(query);
++        String scope = captureCacheScope();
++        JmFavoritePage cachedJmFavoritePage = getCachedJmFavoritePage(query, scope);
+         if (cachedJmFavoritePage != null) {
+             return cachedJmFavoritePage;
+         }
+@@ -203,14 +206,15 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+ 
+         JmHtmlResponse jmHtmlResponse = executeGetRequest(url.build());
+         JmFavoritePage jmFavoritePage = HtmlParser.parseFavoritePage(jmHtmlResponse.getHtml(), page);
+-        cacheJmFavoritePage(jmFavoritePage);
++        cacheJmFavoritePage(jmFavoritePage, scope);
+         return jmFavoritePage;
+     }
+ 
+     // == 会话管理层实现 ==
+ 
+     @Override
+-    public JmUserInfo login(String username, String password) {
++    public synchronized JmUserInfo login(String username, String password) {
++        clearLoginSession();
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment("login")
+                 .build();
+@@ -373,7 +377,7 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+     }
+ 
+     @Override
+-    public void toggleAlbumFavorite(String albumId, String folderId) {
++    public synchronized void toggleAlbumFavorite(String albumId, String folderId) {
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment("ajax")
+                 .addPathSegment("favorite_album")
+@@ -420,6 +424,7 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+                 }
+                 throw new ResponseException("Failed to toggle favorite: " + message);
+             }
++            invalidateUserCaches();
+         } catch (ResponseException e) {
+             throw e;
+         } catch (Exception e) {
+@@ -563,7 +568,7 @@ public final class JmHtmlClient extends AbstractJmClient implements JmNovelClien
+     }
+ 
+     @Override
+-    public void logout() {
++    public synchronized void logout() {
+         HttpUrl url = newHttpUrlBuilder()
+                 .addPathSegment("logout")
+                 .build();
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/download/task/ImageDownloadTask.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/download/task/ImageDownloadTask.java
+index 88f794fab6def54fc2c711adda23b8637a7261a0..b4a9c45bc5717b37aa59d7d2d9145bd992b59553 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/download/task/ImageDownloadTask.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/download/task/ImageDownloadTask.java
+@@ -156,12 +156,18 @@ public class ImageDownloadTask extends BaseDownloadTask {
+     private byte[] fetchImageBytes(JmImage image) throws IOException {
+         String downloadUrl = image.getDownloadUrl();
+         List<String> candidateDomains = JmImages.candidateDomains(downloadUrl, 3);
+-        RuntimeException lastError = null;
++        Exception lastError = null;
+         for (String domain : candidateDomains) {
++            if (isDownloadInterrupted()) {
++                throw new IOException("Image download interrupted");
++            }
+             String url = JmImages.replaceDomain(downloadUrl, domain);
+             try {
+                 return doFetchImageBytes(url, image);
+-            } catch (ResponseException | NetworkException e) {
++            } catch (IOException | ResponseException | NetworkException e) {
++                if (isDownloadInterrupted()) {
++                    throw e;
++                }
+                 // 当前图片域名不可达或资源不存在时，切换下一个候选 CDN 域名重试
+                 lastError = e;
+             }
+@@ -169,7 +175,16 @@ public class ImageDownloadTask extends BaseDownloadTask {
+         if (lastError instanceof ResponseException responseException) {
+             throw responseException;
+         }
+-        throw (NetworkException) lastError;
++        if (lastError instanceof IOException ioException) {
++            throw ioException;
++        }
++        throw new NetworkException("Failed to fetch image from candidate CDNs", lastError);
++    }
++
++    private boolean isDownloadInterrupted() {
++        TaskState state = currentState();
++        return state == TaskState.PAUSED || state == TaskState.CANCELLING || state == TaskState.CANCELLED
++                || Thread.currentThread().isInterrupted();
+     }
+ 
+     private byte[] doFetchImageBytes(String url, JmImage image) throws IOException {
+@@ -184,6 +199,10 @@ public class ImageDownloadTask extends BaseDownloadTask {
+ 
+         Call currentCall = imageClient.newCall(request);
+         this.networkCall = currentCall;
++        if (isDownloadInterrupted()) {
++            currentCall.cancel();
++            throw new IOException("Image download interrupted");
++        }
+ 
+         try (Response response = currentCall.execute()) {
+ 
+@@ -276,7 +295,7 @@ public class ImageDownloadTask extends BaseDownloadTask {
+ 
+                 byte[] content = baos.toByteArray();
+ 
+-                if (image.isGif()) {
++                if (image.isGif() || image.isRawImage()) {
+                     return content;
+                 }
+                 return JmImageTool.decryptImage(content, image);
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/SessionCookies.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/SessionCookies.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f5ec29d27222fe870458bf86481998afcea014c
+--- /dev/null
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/SessionCookies.java
+@@ -0,0 +1,77 @@
++package io.github.jukomu.jmcomic.core.net;
++
++import io.github.jukomu.jmcomic.core.util.JsonUtils;
++
++import java.net.CookieManager;
++import java.net.HttpCookie;
++import java.net.URI;
++import java.util.ArrayList;
++import java.util.List;
++
++/** Versioned cookie strings retain the scope omitted by HttpCookie's version-0 toString(). */
++public final class SessionCookies {
++    private static final String PREFIX = "jm-cookie-v1:";
++
++    private SessionCookies() {}
++
++    private record StoredCookie(String name, String value, String domain, String path,
++                                boolean secure, boolean httpOnly, int version, long expiresAt,
++                                String portList, String origin, String loginHost) {}
++
++    public static List<String> extract(CookieManager manager, String loginHost) {
++        List<String> result = new ArrayList<>();
++        var store = manager.getCookieStore();
++        for (HttpCookie cookie : store.getCookies()) {
++            if (cookie.hasExpired()) continue;
++            URI origin = store.getURIs().stream().filter(uri -> store.get(uri).contains(cookie)).findFirst().orElse(null);
++            long maxAge = cookie.getMaxAge();
++            long now = System.currentTimeMillis();
++            long expiresAt = maxAge < 0 ? -1 : maxAge > (Long.MAX_VALUE - now) / 1000
++                    ? Long.MAX_VALUE : now + maxAge * 1000;
++            StoredCookie stored = new StoredCookie(cookie.getName(), cookie.getValue(), cookie.getDomain(),
++                    cookie.getPath(), cookie.getSecure(), cookie.isHttpOnly(), cookie.getVersion(), expiresAt,
++                    cookie.getPortlist(), origin == null ? null : origin.toString(), loginHost);
++            result.add(PREFIX + JsonUtils.getGson().toJson(stored));
++        }
++        return result;
++    }
++
++    /** Returns the saved login node, if present. Legacy Set-Cookie strings remain accepted. */
++    public static String restore(CookieManager manager, List<String> strings) {
++        String loginHost = null;
++        if (strings == null) return null;
++        for (String value : strings) {
++            try {
++                if (value.startsWith(PREFIX)) {
++                    StoredCookie stored = JsonUtils.getGson().fromJson(value.substring(PREFIX.length()), StoredCookie.class);
++                    long now = System.currentTimeMillis();
++                    if (stored.expiresAt >= 0 && stored.expiresAt <= now) continue;
++                    HttpCookie cookie = new HttpCookie(stored.name, stored.value);
++                    cookie.setDomain(stored.domain);
++                    cookie.setPath(stored.path);
++                    cookie.setSecure(stored.secure);
++                    cookie.setHttpOnly(stored.httpOnly);
++                    cookie.setVersion(stored.version);
++                    cookie.setPortlist(stored.portList);
++                    cookie.setMaxAge(stored.expiresAt < 0 ? -1 : Math.max(1, (stored.expiresAt - now) / 1000));
++                    URI origin = stored.origin == null ? originFor(cookie) : URI.create(stored.origin);
++                    manager.getCookieStore().add(origin, cookie);
++                    if (stored.loginHost != null && !stored.loginHost.isBlank()) loginHost = stored.loginHost;
++                } else {
++                    for (HttpCookie cookie : HttpCookie.parse(value)) {
++                        manager.getCookieStore().add(originFor(cookie), cookie);
++                    }
++                }
++            } catch (IllegalArgumentException | com.google.gson.JsonParseException | NullPointerException ignored) {
++                // Skip malformed persisted entries without losing the remaining cookies.
++            }
++        }
++        return loginHost;
++    }
++
++    private static URI originFor(HttpCookie cookie) {
++        String domain = cookie.getDomain();
++        if (domain == null || domain.isBlank()) return null;
++        return URI.create("https://" + (domain.startsWith(".") ? domain.substring(1) : domain));
++    }
++}
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/interceptor/RetryAndDomainRedirectInterceptor.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/interceptor/RetryAndDomainRedirectInterceptor.java
+index f8b1c95271b99e160ad686ddacd6e59cd0a34d0f..ece61b3e357cf4d7b5028f1ba35606bfe018cb54 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/interceptor/RetryAndDomainRedirectInterceptor.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/interceptor/RetryAndDomainRedirectInterceptor.java
+@@ -37,11 +37,14 @@ public final class RetryAndDomainRedirectInterceptor implements Interceptor {
+     @Override
+     public Response intercept(@NotNull Chain chain) throws IOException {
+         Request originalRequest = chain.request();
++        // GET/HEAD are the read operations supported by this library. In particular,
++        // never replay POST after an ambiguous transport or server failure.
++        final boolean canRetry = "GET".equals(originalRequest.method()) || "HEAD".equals(originalRequest.method());
+         final boolean isPlaceholder = isPlaceholderRequest(originalRequest);
+         IOException lastException = null;
+         // MySQL 临时错误有独立的一次重试机会，不占用配置的普通重试次数。
+         boolean transientMysqlRetryUsed = false;
+-        int maxAttempts = maxRetriesPerRequest + 1;
++        int maxAttempts = canRetry ? maxRetriesPerRequest + 1 : 1;
+ 
+         for (int tryCount = 0; tryCount < maxAttempts; tryCount++) {
+             Request requestToProceed;
+@@ -73,7 +76,7 @@ public final class RetryAndDomainRedirectInterceptor implements Interceptor {
+ 
+                 boolean transientMysqlFailure;
+                 try {
+-                    transientMysqlFailure = isPlaceholder && isTransientMysqlFailure(response);
++                    transientMysqlFailure = canRetry && isPlaceholder && isTransientMysqlFailure(response);
+                 } catch (IOException e) {
+                     response.close();
+                     throw e;
+@@ -103,6 +106,13 @@ public final class RetryAndDomainRedirectInterceptor implements Interceptor {
+                     return response;
+                 }
+ 
++                if (!canRetry) {
++                    if (response.code() >= 500 || response.code() == 403) {
++                        domainManager.reportFailure(currentHost);
++                    }
++                    return response;
++                }
++
+                 // 服务端错误 (HTTP 5xx)，报告失败，关闭响应，然后继续循环重试
+                 if (response.code() >= 500) {
+                     domainManager.reportFailure(currentHost);
+@@ -132,6 +142,9 @@ public final class RetryAndDomainRedirectInterceptor implements Interceptor {
+                 }
+ 
+                 domainManager.reportFailure(currentHost);
++                if (!canRetry) {
++                    throw e;
++                }
+                 lastException = e;
+                 logger.warn("Request to {} failed with IOException: {}", requestUrl, e.getMessage());
+             }
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
+index 047f9e80aa95fda503ce711e4524e5a1e82e693d..bbcbe92d7a1334194021b3d0dd69834902ce002f 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
+@@ -1,5 +1,8 @@
+ package io.github.jukomu.jmcomic.core.net.model;
+ 
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
+ import io.github.jukomu.jmcomic.api.exception.JmComicException;
+ import io.github.jukomu.jmcomic.api.exception.ResourceNotFoundException;
+ import io.github.jukomu.jmcomic.api.exception.ResponseException;
+@@ -50,16 +53,43 @@ public class JmApiResponse extends JmResponse {
+ 
+     @Override
+     public void requireSuccess() throws ResponseException {
+-        super.requireSuccess();
++        // Check HTTP first, then preserve the separate API business error code.
++        if (!rawResponse.isSuccessful()) {
++            throw new ResponseException("Request failed with HTTP code: " + getHttpCode() + ", " + getErrorMessage(), getHttpCode(), getHttpCode());
++        }
++        Object code = getJson().get("code");
++        if (!(code instanceof Number) || ((Number) code).intValue() != 200) {
++            int errorCode = code instanceof Number ? ((Number) code).intValue() : -1;
++            throw new ResponseException("API request failed with code: " + errorCode + ", " + getErrorMessage(), errorCode, getHttpCode());
++        }
++        String decodedData;
+         try {
+-            String decodedData = getDecodedData();
+-            // 判断本子是否存在（仅当数据能被正确解密时检查）
+-            if (decodedData.contains("\"name\":null") && decodedData.contains("\"images\":[]")) {
+-                throw new ResourceNotFoundException("请求的资源不存在", getOriginUrl());
+-            }
++            decodedData = getDecodedData();
+         } catch (JmComicException e) {
+             // 某些接口（如 hot_tags）使用不同的加密密钥，此处忽略解密异常
+             // 调用方（如 getHotTags）会自行处理失败情况
++            return;
++        }
++        JsonElement decoded = JsonParser.parseString(decodedData);
++        if (decoded.isJsonObject()) {
++            JsonObject object = decoded.getAsJsonObject();
++            JsonElement name = object.get("name");
++            JsonElement images = object.get("images");
++            if (name != null && name.isJsonNull() && images != null && images.isJsonArray()
++                    && images.getAsJsonArray().isEmpty()) {
++                throw new ResourceNotFoundException("请求的资源不存在", getOriginUrl());
++            }
++        }
++    }
++
++    @Override
++    public String getErrorMessage() {
++        try {
++            Object message = getJson().get("msg");
++            if (message == null) message = getJson().get("errorMsg");
++            return message != null ? message.toString() : super.getErrorMessage();
++        } catch (com.google.gson.JsonParseException | NullPointerException e) {
++            return super.getErrorMessage();
+         }
+     }
+ 
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
+index 2e23cb3a55e22905e49abe6ee6821d27fa443ad8..bf776eaceebd0cbdb97e7c7e7c8d9d67495be52e 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
+@@ -49,7 +49,7 @@ public class JmResponse extends CommonResponse {
+     @Override
+     public void requireSuccess() throws ResponseException {
+         if (isNotSuccess()) {
+-            throw new ResponseException("Request failed with code: " + getHttpCode() + ", error message: " + getErrorMessage(), getHttpCode());
++            throw new ResponseException("Request failed with code: " + getHttpCode() + ", error message: " + getErrorMessage(), getHttpCode(), getHttpCode());
+         }
+     }
+ 
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java
+index f520b127c947222bffd412159cb23fb2e8c0f595..779447e3e5336bf36e1ae921b90f520cecbba841 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java
+@@ -37,8 +37,19 @@ public final class JmDomainManager {
+      */
+     static final int DEAD_MARK = Integer.MAX_VALUE / 2;
+ 
+-    private final CopyOnWriteArrayList<String> domains;
+-    private final ConcurrentHashMap<String, AtomicInteger> failureCounts = new ConcurrentHashMap<>();
++    private static final class DomainState {
++        final List<String> domains;
++        final Map<String, AtomicInteger> failureCounts;
++        volatile boolean allDeadFallback;
++
++        DomainState(List<String> domains) {
++            this.domains = List.copyOf(domains.stream().distinct().collect(Collectors.toList()));
++            this.failureCounts = this.domains.stream().collect(Collectors.toUnmodifiableMap(
++                    domain -> domain, domain -> new AtomicInteger(0)));
++        }
++    }
++
++    private volatile DomainState domainState;
+     private final ThreadLocal<Boolean> initializationContext = new ThreadLocal<>();
+     private volatile InitializationState initializationState = InitializationState.INITIALIZING;
+     private volatile CompletableFuture<Void> initializationFuture = new CompletableFuture<>();
+@@ -50,11 +61,8 @@ public final class JmDomainManager {
+      */
+     private volatile ScheduledExecutorService probeScheduler;
+ 
+-    private volatile boolean allDeadFallback;
+-
+     public JmDomainManager(List<String> domains) {
+-        this.domains = new CopyOnWriteArrayList<>(domains);
+-        domains.forEach(domain -> failureCounts.putIfAbsent(domain, new AtomicInteger(0)));
++        this.domainState = new DomainState(domains);
+     }
+ 
+     /**
+@@ -67,8 +75,9 @@ public final class JmDomainManager {
+         if (!Boolean.TRUE.equals(initializationContext.get())) {
+             blockUntilInitialized();
+         }
+-        return domains.stream()
+-                .min(Comparator.comparingInt(domain -> failureCounts.get(domain).get()))
++        DomainState snapshot = domainState;
++        return snapshot.domains.stream()
++                .min(Comparator.comparingInt(domain -> snapshot.failureCounts.get(domain).get()))
+                 .orElse(null);
+     }
+ 
+@@ -78,7 +87,7 @@ public final class JmDomainManager {
+      * @param domain 请求成功的域名。
+      */
+     public void reportSuccess(String domain) {
+-        AtomicInteger count = failureCounts.get(domain);
++        AtomicInteger count = domainState.failureCounts.get(domain);
+         if (count != null) {
+             count.set(0);
+         }
+@@ -90,7 +99,7 @@ public final class JmDomainManager {
+      * @param domain 请求失败的域名。
+      */
+     public void reportFailure(String domain) {
+-        AtomicInteger count = failureCounts.get(domain);
++        AtomicInteger count = domainState.failureCounts.get(domain);
+         if (count != null) {
+             count.incrementAndGet();
+         }
+@@ -101,10 +110,11 @@ public final class JmDomainManager {
+      */
+     public Map<String, Integer> getDomainStates() {
+         blockUntilInitialized();
+-        return domains.stream()
++        DomainState snapshot = domainState;
++        return snapshot.domains.stream()
+                 .collect(Collectors.toMap(
+                         domain -> domain,
+-                        domain -> failureCounts.get(domain).get()
++                        domain -> snapshot.failureCounts.get(domain).get()
+                 ));
+     }
+ 
+@@ -112,14 +122,11 @@ public final class JmDomainManager {
+      * 更新域名列表并清空所有失败计数。
+      */
+     public void updateDomains(List<String> newDomains) {
+-        domains.clear();
+-        domains.addAll(newDomains);
+-        failureCounts.clear();
+-        domains.forEach(domain -> failureCounts.putIfAbsent(domain, new AtomicInteger(0)));
++        domainState = new DomainState(newDomains);
+     }
+ 
+     public CopyOnWriteArrayList<String> getDomains() {
+-        return domains;
++        return new CopyOnWriteArrayList<>(domainState.domains);
+     }
+ 
+     public boolean isInitialized() {
+@@ -217,7 +224,10 @@ public final class JmDomainManager {
+      * @param probe 探活实现（由调用方注入，如 HTTP HEAD 请求）
+      */
+     public void probeAllDomains(DomainProbe probe) {
+-        this.allDeadFallback = false;
++        DomainState snapshot = domainState;
++        List<String> domains = snapshot.domains;
++        Map<String, AtomicInteger> failureCounts = snapshot.failureCounts;
++        snapshot.allDeadFallback = false;
+         if (domains.isEmpty()) {
+             logger.warn("域名列表为空，跳过探活");
+             return;
+@@ -262,7 +272,7 @@ public final class JmDomainManager {
+         boolean allDead = domains.stream()
+                 .allMatch(d -> failureCounts.get(d).get() >= DEAD_MARK);
+         if (allDead) {
+-            this.allDeadFallback = true;
++            snapshot.allDeadFallback = true;
+             logger.warn("所有域名探活失败，回退到未探活状态（重置所有计数为 0）");
+             domains.forEach(d -> failureCounts.get(d).set(0));
+         }
+@@ -298,6 +308,9 @@ public final class JmDomainManager {
+ 
+         probeScheduler.scheduleWithFixedDelay(() -> {
+             try {
++                DomainState snapshot = domainState;
++                List<String> domains = snapshot.domains;
++                Map<String, AtomicInteger> failureCounts = snapshot.failureCounts;
+                 List<String> deadDomains = domains.stream()
+                         .filter(d -> failureCounts.get(d).get() >= DEAD_MARK)
+                         .collect(Collectors.toList());
+@@ -337,7 +350,7 @@ public final class JmDomainManager {
+     }
+ 
+     public boolean isAllDeadFallback() {
+-        return allDeadFallback;
++        return domainState.allDeadFallback;
+     }
+ 
+     // == 内部方法 ==
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiClientRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiClientRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0dca566dcd7aceddb935f055cf10263ec496dcb4
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiClientRegressionTest.java
+@@ -0,0 +1,131 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.exception.ResponseException;
++import io.github.jukomu.jmcomic.api.model.FavoriteQuery;
++import io.github.jukomu.jmcomic.api.model.JmAlbum;
++import io.github.jukomu.jmcomic.core.client.impl.JmApiClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.constant.JmConstants;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.*;
++import org.junit.jupiter.api.Test;
++
++import java.io.IOException;
++import java.net.CookieManager;
++import java.util.List;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.*;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ApiClientRegressionTest {
++    private static class Fixture implements AutoCloseable {
++        final AtomicBoolean favorite = new AtomicBoolean();
++        final AtomicBoolean authFailure = new AtomicBoolean();
++        final AtomicInteger logins = new AtomicInteger();
++        final AtomicInteger writes = new AtomicInteger();
++        final AtomicInteger albumReads = new AtomicInteger();
++        final AtomicReference<String> page = new AtomicReference<>();
++        final AtomicBoolean delayAlbum = new AtomicBoolean();
++        final CountDownLatch entered = new CountDownLatch(1);
++        final CountDownLatch release = new CountDownLatch(1);
++        final JmApiClient client;
++
++        Fixture() {
++            OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> {
++                Request request = chain.request();
++                String path = request.url().encodedPath();
++                String data;
++                if (path.equals("/" + JmConstants.API_LOGIN)) {
++                    logins.incrementAndGet();
++                    data = "{\"uid\":\"1\",\"username\":\"Test\"}";
++                } else if (path.equals("/" + JmConstants.API_NOVEL_LIST)) {
++                    page.set(request.url().queryParameter("page"));
++                    data = "{\"total\":0,\"list\":[]}";
++                } else if (path.equals("/" + JmConstants.API_ALBUM)) {
++                    albumReads.incrementAndGet();
++                    data = "{\"id\":\"123\",\"name\":\"Test\",\"is_favorite\":" + favorite.get() + "}";
++                    if (delayAlbum.compareAndSet(true, false)) {
++                        entered.countDown();
++                        try {
++                            if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("Timed out");
++                        } catch (InterruptedException e) {
++                            throw new IOException(e);
++                        }
++                    }
++                } else if (path.equals("/" + JmConstants.API_FAVORITE) && request.method().equals("POST")) {
++                    writes.incrementAndGet();
++                    if (authFailure.get()) {
++                        return ApiResponseRegressionTest.raw(request, 200, "{\"code\":401,\"msg\":\"請先登入會員\"}");
++                    }
++                    favorite.set(!favorite.get());
++                    data = "{\"status\":\"ok\"}";
++                } else if (path.equals("/" + JmConstants.API_FAVORITE)) {
++                    data = "{\"total\":" + (favorite.get() ? 1 : 0) + ",\"list\":[]}";
++                } else throw new IOException("Unexpected path " + path);
++                return ApiResponseRegressionTest.apiResponse(request, data);
++            }).build();
++            client = new JmApiClient(JmConfiguration.builder().build(), http, new CookieManager(),
++                    new JmDomainManager(List.of("example.test")));
++        }
++
++        public void close() {
++            release.countDown();
++            client.close();
++        }
++    }
++
++    @Test
++    void novelListSendsRequestedPage() {
++        try (Fixture fixture = new Fixture()) {
++            fixture.client.getNovelList("latest", 2);
++            assertEquals("2", fixture.page.get());
++            fixture.client.getNovelList("latest", 0);
++            assertEquals("1", fixture.page.get());
++        }
++    }
++
++    @Test
++    void favoriteMutationInvalidatesAlbumAndFavoritePage() {
++        try (Fixture fixture = new Fixture()) {
++            FavoriteQuery query = FavoriteQuery.ofPage(1);
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(0, fixture.client.getFavorites(query, true).totalItems());
++            fixture.client.toggleAlbumFavorite("123", "0");
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(1, fixture.client.getFavorites(query, true).totalItems());
++            assertEquals(2, fixture.albumReads.get());
++        }
++    }
++
++    @Test
++    void oldAlbumCannotOverwriteMutationResult() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.delayAlbum.set(true);
++            CompletableFuture<JmAlbum> old = CompletableFuture.supplyAsync(() -> fixture.client.getAlbum("123"));
++            try {
++                assertTrue(fixture.entered.await(5, TimeUnit.SECONDS));
++                fixture.client.toggleAlbumFavorite("123", "0");
++                assertTrue(fixture.client.getAlbum("123").isFavorite());
++            } finally {
++                fixture.release.countDown();
++            }
++            assertFalse(old.get(5, TimeUnit.SECONDS).isFavorite());
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(2, fixture.albumReads.get());
++        }
++    }
++
++    @Test
++    void postAuthenticationFailureDoesNotReloginAndReplayWrite() {
++        try (Fixture fixture = new Fixture()) {
++            fixture.client.login("Test", "password");
++            fixture.authFailure.set(true);
++            ResponseException failure = assertThrows(ResponseException.class,
++                    () -> fixture.client.toggleAlbumFavorite("123", "0"));
++            assertEquals(401, failure.getErrorCode());
++            assertEquals(1, fixture.logins.get());
++            assertEquals(1, fixture.writes.get());
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eca60dc7491579be332bf37c5f842d809b8a2945
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
+@@ -0,0 +1,78 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.exception.ResourceNotFoundException;
++import io.github.jukomu.jmcomic.api.exception.ResponseException;
++import io.github.jukomu.jmcomic.core.constant.JmConstants;
++import io.github.jukomu.jmcomic.core.crypto.JmCryptoTool;
++import io.github.jukomu.jmcomic.core.net.model.JmApiResponse;
++import okhttp3.*;
++import org.junit.jupiter.api.Test;
++
++import javax.crypto.Cipher;
++import javax.crypto.spec.SecretKeySpec;
++import java.nio.charset.StandardCharsets;
++import java.util.Base64;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ApiResponseRegressionTest {
++    static Response raw(Request request, int code, String body) {
++        return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("test")
++                .body(ResponseBody.create(body, MediaType.get("application/json"))).build();
++    }
++
++    static String encoded(String timestamp, String data) {
++        try {
++            Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");
++            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(JmCryptoTool.md5Hex(timestamp + JmConstants.APP_DATA_SECRET)
++                    .getBytes(StandardCharsets.UTF_8), "AES"));
++            return "{\"code\":200,\"data\":\"" + Base64.getEncoder().encodeToString(
++                    cipher.doFinal(data.getBytes(StandardCharsets.UTF_8))) + "\"}";
++        } catch (Exception e) {
++            throw new AssertionError(e);
++        }
++    }
++
++    static Response apiResponse(Request request, String data) {
++        String timestamp = request.header(JmConstants.APP_HEADER_TOKEN_PARAM).split(",")[0];
++        return raw(request, 200, encoded(timestamp, data));
++    }
++
++    private static JmApiResponse response(int status, String content) {
++        return new JmApiResponse(raw(new Request.Builder().url("https://example.test/album").build(), status, content), "123");
++    }
++
++    @Test
++    void missingResourceWithWhitespaceEscapesAndReorderedFieldsPropagates() {
++        JmApiResponse result = response(200, encoded("123", "{ \"images\" : [ ], \"na\\u006de\" : null }"));
++        assertThrows(ResourceNotFoundException.class, result::requireSuccess);
++    }
++
++    @Test
++    void emptyApiPayloadStillReportsMissingResource() {
++        assertThrows(ResourceNotFoundException.class, () -> response(200, "{\"code\":200,\"data\":\"\"}").requireSuccess());
++    }
++
++    @Test
++    void validEmptyImageListIsNotMissingWhenNameExists() {
++        assertDoesNotThrow(() -> response(200, encoded("123", "{\"name\":\"Test\",\"images\":[]}")).requireSuccess());
++    }
++
++    @Test
++    void businessCodeAndMessageArePreserved() {
++        ResponseException error = assertThrows(ResponseException.class,
++                () -> response(200, "{\"code\":401,\"msg\":\"請先登入會員\"}").requireSuccess());
++        assertEquals(401, error.getErrorCode());
++        assertEquals(200, error.getHttpCode());
++        assertTrue(error.getMessage().contains("請先登入會員"));
++    }
++
++    @Test
++    void httpFailureWinsOverBusinessCodeAndAcceptsNonJsonBody() {
++        ResponseException error = assertThrows(ResponseException.class,
++                () -> response(503, "maintenance").requireSuccess());
++        assertEquals(503, error.getErrorCode());
++        assertEquals(503, error.getHttpCode());
++        assertTrue(error.getMessage().contains("maintenance"));
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/BoundNodeRecoveryRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/BoundNodeRecoveryRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..52f834678386c16adf0e13c0a0c9084473f5a0ca
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/BoundNodeRecoveryRegressionTest.java
+@@ -0,0 +1,173 @@
++package io.github.jukomu.jmcomic.core;
++
++import com.sun.net.httpserver.HttpServer;
++import io.github.jukomu.jmcomic.api.exception.NetworkException;
++import io.github.jukomu.jmcomic.core.client.impl.JmApiClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.constant.JmConstants;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.*;
++import okhttp3.java.net.cookiejar.JavaNetCookieJar;
++import org.junit.jupiter.api.Test;
++
++import java.net.*;
++import java.nio.charset.StandardCharsets;
++import java.util.*;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.*;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BoundNodeRecoveryRegressionTest {
++    private static class Fixture implements AutoCloseable {
++        final HttpServer a = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        final HttpServer b = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        final AtomicInteger bLogins = new AtomicInteger();
++        final AtomicInteger bReads = new AtomicInteger();
++        final AtomicBoolean leakedCookie = new AtomicBoolean();
++        final AtomicBoolean rejectB = new AtomicBoolean();
++        final AtomicBoolean delayFailure = new AtomicBoolean();
++        final CountDownLatch entered = new CountDownLatch(1);
++        final CountDownLatch release = new CountDownLatch(1);
++        final JmApiClient client;
++
++        Fixture() throws Exception {
++            a.createContext("/", exchange -> serve(exchange, false));
++            b.createContext("/", exchange -> serve(exchange, true));
++            a.start();
++            b.start();
++            CookieManager cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
++            OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false)
++                    .proxy(Proxy.NO_PROXY).dns(host -> List.of(InetAddress.getByName("127.0.0.1")))
++                    .addInterceptor(chain -> {
++                        Request request = chain.request();
++                        if (request.url().encodedPath().equals("/" + JmConstants.API_ALBUM)
++                                && delayFailure.compareAndSet(true, false)) {
++                            entered.countDown();
++                            try {
++                                if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("timed out");
++                            } catch (InterruptedException e) {
++                                throw new java.io.IOException(e);
++                            }
++                            throw new java.io.IOException("old node connection failed");
++                        }
++                        boolean second = request.url().host().equals("b.test");
++                        return chain.proceed(request.newBuilder().url(request.url().newBuilder()
++                                .scheme("http").host(second ? "b.test" : "a.test")
++                                .port(second ? b.getAddress().getPort() : a.getAddress().getPort()).build()).build());
++                    }).cookieJar(new JavaNetCookieJar(cookies)).build();
++            JmDomainManager domains = new JmDomainManager(List.of("a.test", "b.test"));
++            domains.setInitialized(true);
++            client = new JmApiClient(JmConfiguration.builder().build(), http, cookies, domains);
++            client.login("Test", "password");
++        }
++
++        void serve(com.sun.net.httpserver.HttpExchange exchange, boolean second) throws java.io.IOException {
++            String path = exchange.getRequestURI().getPath();
++            String cookie = exchange.getRequestHeaders().getFirst("Cookie");
++            exchange.getRequestBody().readAllBytes();
++            String body;
++            if (path.equals("/" + JmConstants.API_LOGIN)) {
++                if (second) {
++                    bLogins.incrementAndGet();
++                    if (cookie != null && cookie.contains("account-a")) leakedCookie.set(true);
++                }
++                if (second && rejectB.get()) {
++                    body = "{\"code\":401,\"msg\":\"login rejected\"}";
++                } else {
++                    exchange.getResponseHeaders().add("Set-Cookie", "AVS=account-" + (second ? "b" : "a") + "; Path=/");
++                    exchange.getResponseHeaders().add("Location", "https://" + (second ? "b.test" : "a.test") + "/");
++                    String timestamp = exchange.getRequestHeaders().getFirst(JmConstants.APP_HEADER_TOKEN_PARAM).split(",")[0];
++                    body = ApiResponseRegressionTest.encoded(timestamp, "{\"uid\":\"1\",\"username\":\"Test\"}");
++                }
++            } else {
++                if (second) bReads.incrementAndGet();
++                if (cookie == null || !cookie.contains(second ? "account-b" : "account-a")) {
++                    body = "{\"code\":401,\"msg\":\"independent authentication required\"}";
++                } else {
++                    String timestamp = exchange.getRequestHeaders().getFirst(JmConstants.APP_HEADER_TOKEN_PARAM).split(",")[0];
++                    body = ApiResponseRegressionTest.encoded(timestamp, "{\"id\":\"123\",\"name\":\"Test\",\"is_favorite\":true}");
++                }
++            }
++            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
++            exchange.sendResponseHeaders(200, bytes.length);
++            exchange.getResponseBody().write(bytes);
++            exchange.close();
++        }
++
++        public void close() {
++            release.countDown();
++            client.close();
++            a.stop(0);
++            b.stop(0);
++        }
++    }
++
++    @Test
++    void failedBoundGetAuthenticatesBWithoutSendingACookie() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.a.stop(0);
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(1, fixture.bLogins.get());
++            assertEquals(1, fixture.bReads.get());
++            assertFalse(fixture.leakedCookie.get());
++            // The committed session remains independently usable after the temporary client closes.
++            assertTrue(fixture.client.getAlbum("456").isFavorite());
++            assertEquals(1, fixture.bLogins.get());
++            assertEquals(2, fixture.bReads.get());
++        }
++    }
++
++    @Test
++    void cookieOnlyRestoredSessionDoesNotAttemptPasswordlessRecovery() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            List<String> cookies = fixture.client.extractCookies();
++            fixture.client.restoreSession("Test", "1", cookies);
++            fixture.a.stop(0);
++            assertThrows(NetworkException.class, () -> fixture.client.getAlbum("123"));
++            assertEquals(0, fixture.bLogins.get());
++            assertEquals("Test", fixture.client.getUsername());
++        }
++    }
++
++    @Test
++    void failedBoundPostIsNotReplayedOrUsedToTriggerLogin() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.a.stop(0);
++            assertThrows(NetworkException.class, () -> fixture.client.toggleAlbumFavorite("123", "0"));
++            assertEquals(0, fixture.bLogins.get());
++            assertEquals(0, fixture.bReads.get());
++        }
++    }
++
++    @Test
++    void failedCandidateLoginDoesNotReplaceCurrentSession() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.rejectB.set(true);
++            fixture.a.stop(0);
++            assertThrows(NetworkException.class, () -> fixture.client.getAlbum("123"));
++            assertEquals(1, fixture.bLogins.get());
++            assertEquals(0, fixture.bReads.get());
++            assertTrue(fixture.client.getCookieManager().getCookieStore().getCookies().stream()
++                    .anyMatch(cookie -> cookie.getValue().equals("account-a")));
++            assertFalse(fixture.leakedCookie.get());
++        }
++    }
++
++    @Test
++    void oldNetworkFailureCannotRecoverOverNewAccount() throws Exception {
++        try (Fixture fixture = new Fixture()) {
++            fixture.delayFailure.set(true);
++            CompletableFuture<?> old = CompletableFuture.runAsync(() -> fixture.client.getAlbum("123"));
++            try {
++                assertTrue(fixture.entered.await(5, TimeUnit.SECONDS));
++                fixture.client.restoreSession("NewAccount", "2", List.of());
++            } finally {
++                fixture.release.countDown();
++            }
++            assertThrows(ExecutionException.class, () -> old.get(5, TimeUnit.SECONDS));
++            assertEquals("NewAccount", fixture.client.getUsername());
++            assertEquals(0, fixture.bLogins.get());
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DomainSnapshotRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DomainSnapshotRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b33f7508df81e3dc608a8e9c92ab31b2ddf09240
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DomainSnapshotRegressionTest.java
+@@ -0,0 +1,75 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.OkHttpClient;
++import org.junit.jupiter.api.Test;
++
++import java.net.CookieManager;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.*;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class DomainSnapshotRegressionTest {
++    @Test
++    void updatesAndReadsAlwaysUseCompleteDomainState() throws Exception {
++        JmDomainManager manager = new JmDomainManager(List.of("first.test"));
++        manager.setInitialized(true);
++        CompletableFuture<Void> updates = CompletableFuture.runAsync(() -> {
++            for (int i = 0; i < 5000; i++) manager.updateDomains(List.of("host" + i + ".test"));
++        });
++        CompletableFuture<Void> reads = CompletableFuture.runAsync(() -> {
++            for (int i = 0; i < 5000; i++) {
++                assertNotNull(manager.getBestDomain());
++                Map<String, Integer> states = manager.getDomainStates();
++                assertEquals(1, states.size());
++                assertTrue(states.values().stream().allMatch(value -> value == 0));
++            }
++        });
++        CompletableFuture.allOf(updates, reads).get(10, TimeUnit.SECONDS);
++        manager.getDomains().clear();
++        assertNotNull(manager.getBestDomain());
++    }
++
++    @Test
++    void lateProbeCannotMarkNewDomainSnapshotDead() throws Exception {
++        JmDomainManager manager = new JmDomainManager(List.of("same.test"));
++        manager.setInitialized(true);
++        CountDownLatch entered = new CountDownLatch(1);
++        CountDownLatch release = new CountDownLatch(1);
++        CompletableFuture<Void> oldProbe = CompletableFuture.runAsync(() -> manager.probeAllDomains(domain -> {
++            entered.countDown();
++            try {
++                if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("probe timed out");
++            } catch (InterruptedException e) {
++                throw new AssertionError(e);
++            }
++            return false;
++        }));
++        try {
++            assertTrue(entered.await(5, TimeUnit.SECONDS));
++            manager.updateDomains(List.of("same.test", "new.test"));
++        } finally {
++            release.countDown();
++        }
++        oldProbe.get(5, TimeUnit.SECONDS);
++        assertEquals(Map.of("same.test", 0, "new.test", 0), manager.getDomainStates());
++        assertFalse(manager.isAllDeadFallback());
++    }
++
++    @Test
++    void allDeadFallbackBuildsAnImmutableStatusResult() {
++        JmDomainManager manager = new JmDomainManager(List.of("one.test", "two.test"));
++        manager.setInitialized(true);
++        manager.probeAllDomains(domain -> false);
++        try (JmHtmlClient client = new JmHtmlClient(JmConfiguration.builder().build(), new OkHttpClient(),
++                new CookieManager(), manager)) {
++            Map<String, Integer> states = client.getDomainStates();
++            assertEquals(Map.of("one.test", -1, "two.test", -1), states);
++            assertThrows(UnsupportedOperationException.class, () -> states.put("other.test", 0));
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DownloadRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DownloadRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a6cdc4a786b8b3cef0a57106400b377e3e2f386
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DownloadRegressionTest.java
+@@ -0,0 +1,103 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.download.DownloadResult;
++import io.github.jukomu.jmcomic.api.download.enums.TaskState;
++import io.github.jukomu.jmcomic.api.model.*;
++import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.download.task.ImageDownloadTask;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import io.github.jukomu.jmcomic.core.parser.ApiParser;
++import okhttp3.*;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.io.IOException;
++import java.net.CookieManager;
++import java.nio.file.*;
++import java.time.Duration;
++import java.util.*;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class DownloadRegressionTest {
++    @TempDir Path temporary;
++
++    private static JmHtmlClient client(OkHttpClient http) {
++        return new JmHtmlClient(JmConfiguration.builder().build(), http, new CookieManager(),
++                new JmDomainManager(List.of("example.test")));
++    }
++
++    @Test
++    void urlOnlyDownloadPreservesBytesWithoutImageDecoding() throws Exception {
++        byte[] original = new byte[]{1, 3, 5, 7};
++        OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> new Response.Builder()
++                .request(chain.request()).code(200).message("OK").protocol(Protocol.HTTP_1_1)
++                .body(ResponseBody.create(original, MediaType.get("image/webp"))).build()).build();
++        try (JmHtmlClient client = client(http)) {
++            Path file = temporary.resolve("raw.webp");
++            client.downloadImage("https://images.test/raw.webp?key=123", file);
++            assertArrayEquals(original, Files.readAllBytes(file));
++        }
++    }
++
++    @Test
++    void imageTaskFallsBackAfterIoFailureAndPreservesRawBytes() throws Exception {
++        AtomicInteger requests = new AtomicInteger();
++        List<String> hosts = new ArrayList<>();
++        OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> {
++            hosts.add(chain.request().url().host());
++            if (requests.incrementAndGet() == 1) throw new IOException("CDN unavailable");
++            return new Response.Builder().request(chain.request()).code(200).message("OK")
++                    .protocol(Protocol.HTTP_1_1).body(ResponseBody.create(new byte[]{2, 4, 6}, null)).build();
++        }).build();
++        JmImage image = new JmImage("", "", "raw.webp", "https://first.test/raw.webp", "", 1);
++        Path target = temporary.resolve("download.webp");
++        ImageDownloadTask task = new ImageDownloadTask(image, http, target, temporary.resolve("download.tmp"), Duration.ofSeconds(1), null);
++        task.downloadImage(image);
++        assertArrayEquals(new byte[]{2, 4, 6}, Files.readAllBytes(target));
++        assertEquals(2, requests.get());
++        assertNotEquals(hosts.get(0), hosts.get(1));
++    }
++
++    @Test
++    void canceledImageTaskDoesNotSwitchCdn() {
++        AtomicInteger sends = new AtomicInteger();
++        AtomicReference<ImageDownloadTask> current = new AtomicReference<>();
++        OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> {
++            sends.incrementAndGet();
++            current.get().cancel();
++            throw new IOException("Canceled");
++        }).build();
++        JmImage image = new JmImage("", "", "raw.webp", "https://first.test/raw.webp", "", 1);
++        ImageDownloadTask task = new ImageDownloadTask(image, http, temporary.resolve("cancel.webp"),
++                temporary.resolve("cancel.tmp"), Duration.ofSeconds(1), null);
++        current.set(task);
++        assertThrows(IOException.class, () -> task.downloadImage(image));
++        assertEquals(TaskState.CANCELLED, task.currentState());
++        assertEquals(1, sends.get());
++    }
++
++    @Test
++    void chapterMetadataFailuresAreReportedByBothAlbumDownloadOverloads() {
++        OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> {
++            throw new IOException("chapter metadata unavailable");
++        }).build();
++        JmAlbum album = ApiParser.parseAlbum("{\"id\":\"123\",\"name\":\"Test\","
++                + "\"series\":[{\"id\":\"10\",\"name\":\"First\",\"sort\":1},{\"id\":\"20\",\"name\":\"Second\",\"sort\":2}]}");
++        ExecutorService executor = Executors.newFixedThreadPool(2);
++        try (JmHtmlClient client = client(http)) {
++            for (DownloadResult result : List.of(client.downloadAlbum(album, temporary, executor),
++                    client.downloadAlbum(album, (parent, photo, image) -> temporary.resolve(image.filename()), executor))) {
++                assertFalse(result.isAllSuccess());
++                assertEquals(Set.of("10", "20"), result.getFailedPhotos().keySet());
++                assertTrue(result.getSuccessfulFiles().isEmpty());
++            }
++        } finally {
++            executor.shutdownNow();
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ImageLoadDiagTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ImageLoadDiagTest.java
+index 7919e81218c27a52b2b26d7f2d88d9ed2af3bfd1..d88278753810cc90fc2f68061cab163af13a73ac 100644
+--- a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ImageLoadDiagTest.java
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ImageLoadDiagTest.java
+@@ -32,7 +32,7 @@ public class ImageLoadDiagTest {
+             JmAlbum album = client.getComicDetail(TEST_ALBUM).getOrThrow();
+             checkUrl("api album cover", album.image());
+ 
+-            JmSearchPage search = client.search(new SearchQuery("閸樼喓顨?, 1)).getOrThrow();
++            JmSearchPage search = client.search(new SearchQuery.Builder().text("test").page(1).build()).getOrThrow();
+             if (!search.content().isEmpty()) {
+                 checkUrl("api search cover", search.content().get(0).image());
+             }
+@@ -66,7 +66,7 @@ public class ImageLoadDiagTest {
+             System.out.println("### html album.image = " + album.image());
+             checkUrl("html album cover", album.image());
+ 
+-            JmSearchPage search = client.search(new SearchQuery("閸樼喓顨?, 1)).getOrThrow();
++            JmSearchPage search = client.search(new SearchQuery.Builder().text("test").page(1).build()).getOrThrow();
+             if (!search.content().isEmpty()) {
+                 checkUrl("html search cover", search.content().get(0).image());
+             }
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/JvmImageRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/JvmImageRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..482a287b7e8d5141f6f82cce810f5ecbe4943f1e
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/JvmImageRegressionTest.java
+@@ -0,0 +1,42 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.model.JmImage;
++import io.github.jukomu.jmcomic.core.crypto.JmImageTool;
++import org.junit.jupiter.api.Test;
++
++import javax.imageio.ImageIO;
++import java.awt.image.BufferedImage;
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class JvmImageRegressionTest {
++    @Test
++    void defaultJvmProcessorStillReassemblesPngWithoutAndroidSupport() throws Exception {
++        BufferedImage input = new BufferedImage(2, 20, BufferedImage.TYPE_INT_RGB);
++        for (int y = 0; y < input.getHeight(); y++) {
++            for (int x = 0; x < input.getWidth(); x++) {
++                input.setRGB(x, y, (y + 1) * 0x080400 + x);
++            }
++        }
++        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
++        assertTrue(ImageIO.write(input, "png", encoded));
++        JmImage image = new JmImage("100", "1", "001.png", "https://example.invalid/001.png", "", 1);
++
++        byte[] decrypted = JmImageTool.decryptImage(encoded.toByteArray(), image);
++        BufferedImage output = ImageIO.read(new ByteArrayInputStream(decrypted));
++
++        assertNotNull(output);
++        assertEquals(2, output.getWidth());
++        assertEquals(20, output.getHeight());
++        for (int y = 0; y < output.getHeight(); y++) {
++            int sourceY = 18 - (y / 2) * 2 + y % 2;
++            for (int x = 0; x < output.getWidth(); x++) {
++                assertEquals(input.getRGB(x, sourceY), output.getRGB(x, y), "pixel " + x + "," + y);
++            }
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/LateCookieRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/LateCookieRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27bb1b0b37cdec3c2c53369c8b2446da1de31c4f
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/LateCookieRegressionTest.java
+@@ -0,0 +1,60 @@
++package io.github.jukomu.jmcomic.core;
++
++import com.sun.net.httpserver.HttpServer;
++import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.*;
++import okhttp3.java.net.cookiejar.JavaNetCookieJar;
++import org.junit.jupiter.api.Test;
++
++import java.net.*;
++import java.util.List;
++import java.util.concurrent.*;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class LateCookieRegressionTest {
++    @Test
++    void lateNetworkResponseCannotRestoreLoggedOutCookie() throws Exception {
++        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        CountDownLatch entered = new CountDownLatch(1);
++        CountDownLatch release = new CountDownLatch(1);
++        server.createContext("/old", exchange -> {
++            entered.countDown();
++            try {
++                if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("timed out");
++                exchange.getResponseHeaders().add("Set-Cookie", "AVS=old-account; Path=/");
++                exchange.sendResponseHeaders(200, 2);
++                exchange.getResponseBody().write(new byte[]{'O', 'K'});
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++            } finally {
++                exchange.close();
++            }
++        });
++        server.start();
++        CookieManager manager = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
++        OkHttpClient http = new OkHttpClient.Builder().cookieJar(new JavaNetCookieJar(manager)).build();
++        try (JmHtmlClient client = new JmHtmlClient(JmConfiguration.builder().build(), http, manager,
++                new JmDomainManager(List.of("127.0.0.1")))) {
++            Request request = new Request.Builder().url("http://127.0.0.1:" + server.getAddress().getPort() + "/old").build();
++            CompletableFuture<?> old = CompletableFuture.runAsync(() -> client.executeRequest(request));
++            try {
++                assertTrue(entered.await(5, TimeUnit.SECONDS));
++                client.clearLoginSession();
++                HttpCookie current = new HttpCookie("AVS", "new-account");
++                current.setPath("/");
++                manager.getCookieStore().add(URI.create(request.url().toString()), current);
++            } finally {
++                release.countDown();
++            }
++            old.get(5, TimeUnit.SECONDS);
++            assertEquals(1, manager.getCookieStore().getCookies().size());
++            assertEquals("new-account", manager.getCookieStore().getCookies().get(0).getValue());
++        } finally {
++            release.countDown();
++            server.stop(0);
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/RequestRetrySafetyTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/RequestRetrySafetyTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e1c73e9315dbdba3fd1f83843b1bcebeefcedb0
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/RequestRetrySafetyTest.java
+@@ -0,0 +1,138 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.core.constant.JmConstants;
++import io.github.jukomu.jmcomic.core.net.interceptor.RetryAndDomainRedirectInterceptor;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.*;
++import org.junit.jupiter.api.Test;
++import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.api.exception.ResponseException;
++import com.sun.net.httpserver.HttpServer;
++
++import java.io.IOException;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class RequestRetrySafetyTest {
++    @Test
++    void okhttpDoesNotReplayPostForRetryAfterZeroOrPreservingRedirect() throws Exception {
++        for (int code : new int[]{503, 307, 308}) {
++            AtomicInteger sends = new AtomicInteger();
++            HttpServer server = HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
++            server.createContext("/", exchange -> {
++                exchange.getRequestBody().readAllBytes();
++                sends.incrementAndGet();
++                exchange.getResponseHeaders().add("Retry-After", "0");
++                exchange.getResponseHeaders().add("Location", "/redirected");
++                byte[] body = "failure".getBytes(java.nio.charset.StandardCharsets.UTF_8);
++                exchange.sendResponseHeaders(code, body.length);
++                exchange.getResponseBody().write(body);
++                exchange.close();
++            });
++            server.start();
++            OkHttpClient http = new OkHttpClient.Builder().retryOnConnectionFailure(false)
++                    .addInterceptor(chain -> chain.proceed(chain.request().newBuilder().url(chain.request().url().newBuilder()
++                            .scheme("http").host("127.0.0.1").port(server.getAddress().getPort()).build()).build())).build();
++            try (JmHtmlClient client = new JmHtmlClient(JmConfiguration.builder().build(), http,
++                    new java.net.CookieManager(), new JmDomainManager(List.of("example.test")))) {
++                assertThrows(ResponseException.class, () -> client.login("Test", "password"));
++                assertEquals(1, sends.get());
++            } finally {
++                server.stop(0);
++            }
++        }
++    }
++
++    private static Request request(boolean post) {
++        Request.Builder builder = new Request.Builder().url("https://" + JmConstants.PLACEHOLDER_HOST + "/favorite");
++        if (post) builder.post(new FormBody.Builder().add("aid", "123").build());
++        return builder.build();
++    }
++
++    private static OkHttpClient client(int retries, Interceptor terminal) {
++        JmDomainManager manager = new JmDomainManager(List.of("one.test", "two.test"));
++        manager.setInitialized(true);
++        return new OkHttpClient.Builder().retryOnConnectionFailure(false)
++                .addInterceptor(new RetryAndDomainRedirectInterceptor(retries,
++                        manager))
++                .addInterceptor(terminal).build();
++    }
++
++    private static Response response(Interceptor.Chain chain, int code, String body) {
++        return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
++                .code(code).message("test").body(ResponseBody.create(body, MediaType.get("text/plain"))).build();
++    }
++
++    @Test
++    void postDoesNotRetryServerErrorsOrForbiddenResponses() throws Exception {
++        for (int code : new int[]{403, 500, 503}) {
++            AtomicInteger sends = new AtomicInteger();
++            OkHttpClient http = client(3, chain -> {
++                sends.incrementAndGet();
++                return response(chain, code, "failure");
++            });
++            try (Response result = http.newCall(request(true)).execute()) {
++                assertEquals(code, result.code());
++                assertEquals("failure", result.body().string());
++            }
++            assertEquals(1, sends.get());
++        }
++    }
++
++    @Test
++    void postDoesNotRetryAmbiguousIoFailure() {
++        AtomicInteger sends = new AtomicInteger();
++        OkHttpClient http = client(3, chain -> {
++            sends.incrementAndGet();
++            throw new IOException("response lost after commit");
++        });
++        IOException error = assertThrows(IOException.class, () -> http.newCall(request(true)).execute());
++        assertEquals("response lost after commit", error.getMessage());
++        assertEquals(1, sends.get());
++    }
++
++    @Test
++    void postDoesNotUseExtraMysqlRetry() throws Exception {
++        AtomicInteger sends = new AtomicInteger();
++        OkHttpClient http = client(0, chain -> {
++            sends.incrementAndGet();
++            return response(chain, 200, "Could not connect to mysql!");
++        });
++        try (Response result = http.newCall(request(true)).execute()) {
++            assertEquals("Could not connect to mysql!", result.body().string());
++        }
++        assertEquals(1, sends.get());
++    }
++
++    @Test
++    void getStillRetriesIoAndServerFailures() throws Exception {
++        for (boolean io : new boolean[]{false, true}) {
++            AtomicInteger sends = new AtomicInteger();
++            OkHttpClient http = client(1, chain -> {
++                if (sends.incrementAndGet() == 1) {
++                    if (io) throw new IOException("temporary failure");
++                    return response(chain, 503, "unavailable");
++                }
++                return response(chain, 200, "OK");
++            });
++            try (Response result = http.newCall(request(false)).execute()) {
++                assertEquals("OK", result.body().string());
++            }
++            assertEquals(2, sends.get());
++        }
++    }
++
++    @Test
++    void getRetainsExtraMysqlRetryWithZeroOrdinaryRetries() throws Exception {
++        AtomicInteger sends = new AtomicInteger();
++        OkHttpClient http = client(0, chain -> response(chain, 200,
++                sends.incrementAndGet() == 1 ? "Could not connect to mysql!" : "OK"));
++        try (Response result = http.newCall(request(false)).execute()) {
++            assertEquals("OK", result.body().string());
++        }
++        assertEquals(2, sends.get());
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCacheRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCacheRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..75bcb226fbb6051ed304b14c7a32dfdf017d2642
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCacheRegressionTest.java
+@@ -0,0 +1,218 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.model.FavoriteQuery;
++import io.github.jukomu.jmcomic.api.model.JmAlbum;
++import io.github.jukomu.jmcomic.api.model.JmFavoritePage;
++import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.net.provider.JmDomainManager;
++import okhttp3.*;
++import org.junit.jupiter.api.Test;
++
++import java.io.IOException;
++import java.net.CookieManager;
++import java.util.List;
++import java.util.concurrent.*;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class SessionCacheRegressionTest {
++    private static final FavoriteQuery QUERY = FavoriteQuery.ofPage(1);
++
++    private static String album(boolean favorite) {
++        return "<input id='album_id' value='123'><h1 id='book-name'>Test</h1>"
++                + "<h2>叙述：Test</h2><span id='albim_likes_123'>0</span>"
++                + "<span id='total_video_comments'>0</span>"
++                + "<a id='favorite_album_123'><i style='color:"
++                + (favorite ? "red" : "#000000") + "'></i></a>";
++    }
++
++    private static String favorites(boolean favorite) {
++        return "<div class='container'><div class='row'><div class='col-md-6'>"
++                + "<div class='panel'><div class='panel-heading'><div class='pull-left'>全部</div>"
++                + "<div>:" + (favorite ? 1 : 0) + "/100</div></div><div class='panel-body'>"
++                + (favorite ? "<div id='favorites_album_123'><span class='title-truncate'>Test</span></div>" : "")
++                + "</div></div></div></div></div><div id='folder_list'><li class='active'>全部</li></div>";
++    }
++
++    private static Response response(Request request, String body) {
++        return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
++                .code(200).message("OK")
++                .body(ResponseBody.create(body, MediaType.get("text/html; charset=utf-8"))).build();
++    }
++
++    private static class Fixture implements AutoCloseable {
++        final AtomicBoolean favorite = new AtomicBoolean();
++        final AtomicInteger albumReads = new AtomicInteger();
++        final AtomicInteger favoriteReads = new AtomicInteger();
++        final AtomicBoolean delayAlbum = new AtomicBoolean();
++        final AtomicBoolean delayFavorites = new AtomicBoolean();
++        final AtomicBoolean failLogout = new AtomicBoolean();
++        final CountDownLatch entered = new CountDownLatch(1);
++        final CountDownLatch release = new CountDownLatch(1);
++        final JmHtmlClient client;
++
++        Fixture(JmConfiguration configuration) {
++            OkHttpClient http = new OkHttpClient.Builder().addInterceptor(chain -> {
++                String path = chain.request().url().encodedPath();
++                if (path.equals("/login")) return response(chain.request(), "{\"status\":1}");
++                if (path.equals("/logout")) {
++                    if (failLogout.get()) throw new IOException("Logout unavailable");
++                    return response(chain.request(), "logged out");
++                }
++                if (path.equals("/ajax/favorite_album")) {
++                    return response(chain.request(), favorite.compareAndSet(false, true)
++                            ? "{\"status\":1}" : "{\"status\":0}");
++                }
++                if (path.equals("/ajax/delete_favorite_album")) {
++                    favorite.set(false);
++                    return response(chain.request(), "{\"status\":1}");
++                }
++                if (path.equals("/album/123")) {
++                    albumReads.incrementAndGet();
++                    String body = album(favorite.get());
++                    delay(delayAlbum);
++                    return response(chain.request(), body);
++                }
++                if (path.endsWith("/favorite/albums")) {
++                    favoriteReads.incrementAndGet();
++                    String body = favorites(favorite.get());
++                    delay(delayFavorites);
++                    return response(chain.request(), body);
++                }
++                throw new IOException("Unexpected request: " + path);
++            }).build();
++            client = new JmHtmlClient(configuration, http, new CookieManager(),
++                    new JmDomainManager(List.of("example.test")));
++        }
++
++        private void delay(AtomicBoolean enabled) throws IOException {
++            if (!enabled.compareAndSet(true, false)) return;
++            entered.countDown();
++            try {
++                if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("Release timed out");
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++                throw new IOException(e);
++            }
++        }
++
++        @Override
++        public void close() {
++            release.countDown();
++            client.close();
++        }
++    }
++
++    @Test
++    void failedRemoteLogoutStillClearsLocalCookiesAndCaches() {
++        try (Fixture fixture = new Fixture(JmConfiguration.builder().build())) {
++            fixture.client.login("A", "password");
++            java.net.HttpCookie cookie = new java.net.HttpCookie("AVS", "test-session");
++            cookie.setDomain("example.test");
++            fixture.client.getCookieManager().getCookieStore().add(java.net.URI.create("https://example.test"), cookie);
++            fixture.favorite.set(true);
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            fixture.failLogout.set(true);
++            assertThrows(io.github.jukomu.jmcomic.api.exception.NetworkException.class, fixture.client::logout);
++            assertFalse(fixture.client.isLoggedIn());
++            assertTrue(fixture.client.getCookieManager().getCookieStore().getCookies().isEmpty());
++            fixture.favorite.set(false);
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++        }
++    }
++
++    @Test
++    void loginLogoutAndRestoreInvalidateAccountData() {
++        try (Fixture fixture = new Fixture(JmConfiguration.builder().build())) {
++            fixture.client.login("A", "password");
++            fixture.favorite.set(true);
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(1, fixture.client.getFavorites(QUERY).totalItems());
++            fixture.client.login("B", "password");
++            fixture.favorite.set(false);
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(0, fixture.client.getFavorites(QUERY).totalItems());
++            fixture.client.logout();
++            fixture.favorite.set(true);
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            fixture.client.restoreSession("C", "3", List.of());
++            fixture.favorite.set(false);
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(4, fixture.albumReads.get());
++        }
++    }
++
++    @Test
++    void clientsSharingConfigurationDoNotShareAccountData() {
++        JmConfiguration configuration = JmConfiguration.builder().build();
++        try (Fixture first = new Fixture(configuration); Fixture second = new Fixture(configuration)) {
++            first.client.login("A", "password");
++            second.client.login("B", "password");
++            first.favorite.set(true);
++            assertTrue(first.client.getAlbum("123").isFavorite());
++            assertFalse(second.client.getAlbum("123").isFavorite());
++            assertEquals(1, first.client.getFavorites(QUERY).totalItems());
++            assertEquals(0, second.client.getFavorites(QUERY).totalItems());
++        }
++    }
++
++    @Test
++    void addAndRemoveFavoriteRefreshBothCaches() {
++        try (Fixture fixture = new Fixture(JmConfiguration.builder().build())) {
++            fixture.client.login("A", "password");
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(0, fixture.client.getFavorites(QUERY).totalItems());
++            fixture.client.toggleAlbumFavorite("123", "0");
++            assertTrue(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(1, fixture.client.getFavorites(QUERY).totalItems());
++            fixture.client.toggleAlbumFavorite("123", "0");
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(0, fixture.client.getFavorites(QUERY).totalItems());
++            assertEquals(3, fixture.albumReads.get());
++            assertEquals(3, fixture.favoriteReads.get());
++        }
++    }
++
++    @Test
++    void oldAlbumResponseCannotRepopulateCacheAfterLogin() throws Exception {
++        try (Fixture fixture = new Fixture(JmConfiguration.builder().build())) {
++            fixture.client.login("A", "password");
++            fixture.favorite.set(true);
++            fixture.delayAlbum.set(true);
++            CompletableFuture<JmAlbum> old = CompletableFuture.supplyAsync(() -> fixture.client.getAlbum("123"));
++            try {
++                assertTrue(fixture.entered.await(5, TimeUnit.SECONDS));
++                fixture.client.login("B", "password");
++                fixture.favorite.set(false);
++                assertFalse(fixture.client.getAlbum("123").isFavorite());
++            } finally {
++                fixture.release.countDown();
++            }
++            assertTrue(old.get(5, TimeUnit.SECONDS).isFavorite());
++            assertFalse(fixture.client.getAlbum("123").isFavorite());
++            assertEquals(2, fixture.albumReads.get());
++        }
++    }
++
++    @Test
++    void oldFavoritePageCannotRepopulateCacheAfterMutation() throws Exception {
++        try (Fixture fixture = new Fixture(JmConfiguration.builder().build())) {
++            fixture.client.login("A", "password");
++            fixture.delayFavorites.set(true);
++            CompletableFuture<JmFavoritePage> old = CompletableFuture.supplyAsync(() -> fixture.client.getFavorites(QUERY));
++            try {
++                assertTrue(fixture.entered.await(5, TimeUnit.SECONDS));
++                fixture.client.toggleAlbumFavorite("123", "0");
++                assertEquals(1, fixture.client.getFavorites(QUERY).totalItems());
++            } finally {
++                fixture.release.countDown();
++            }
++            assertEquals(0, old.get(5, TimeUnit.SECONDS).totalItems());
++            assertEquals(1, fixture.client.getFavorites(QUERY).totalItems());
++            assertEquals(2, fixture.favoriteReads.get());
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCookiesRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCookiesRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..df0415fb8032026a88ef51c106c6fb5527e8ae92
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/SessionCookiesRegressionTest.java
+@@ -0,0 +1,53 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.core.net.SessionCookies;
++import org.junit.jupiter.api.Test;
++
++import java.net.CookieManager;
++import java.net.HttpCookie;
++import java.net.URI;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class SessionCookiesRegressionTest {
++    @Test
++    void versionZeroCookieRetainsDomainPathAndLoginNode() throws Exception {
++        URI uri = URI.create("https://node.test/member/profile");
++        CookieManager source = new CookieManager();
++        HttpCookie cookie = new HttpCookie("AVS", "test-session");
++        cookie.setVersion(0);
++        cookie.setDomain("node.test");
++        cookie.setPath("/member");
++        cookie.setSecure(true);
++        cookie.setHttpOnly(true);
++        source.getCookieStore().add(uri, cookie);
++        CookieManager restored = new CookieManager();
++        assertEquals("node.test", SessionCookies.restore(restored, SessionCookies.extract(source, "node.test")));
++        assertEquals(source.get(uri, Map.of()), restored.get(uri, Map.of()));
++        assertTrue(restored.getCookieStore().getCookies().get(0).isHttpOnly());
++        assertTrue(restored.get(URI.create("https://other.test/member/profile"), Map.of()).get("Cookie").isEmpty());
++        assertTrue(restored.get(URI.create("https://node.test/elsewhere"), Map.of()).get("Cookie").isEmpty());
++    }
++
++    @Test
++    void hostOnlyCookiesRetainTheirOrigin() throws Exception {
++        URI uri = URI.create("https://node.test/");
++        CookieManager source = new CookieManager();
++        HttpCookie cookie = new HttpCookie("session", "host-only");
++        cookie.setVersion(0);
++        cookie.setPath("/");
++        source.getCookieStore().add(uri, cookie);
++        CookieManager restored = new CookieManager();
++        SessionCookies.restore(restored, SessionCookies.extract(source, "node.test"));
++        assertEquals(source.get(uri, Map.of()), restored.get(uri, Map.of()));
++    }
++
++    @Test
++    void legacyDomainCookiesStillRestoreAlongsideMalformedEntries() throws Exception {
++        CookieManager restored = new CookieManager();
++        SessionCookies.restore(restored, List.of("jm-cookie-v1:{bad", "AVS=legacy; Domain=node.test; Path=/"));
++        assertTrue(restored.get(URI.create("https://node.test/"), Map.of()).get("Cookie").toString().contains("AVS=legacy"));
++    }
++}
+diff --git a/tests/OfflineTestRunner.java b/tests/OfflineTestRunner.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a901d7130275134f9f362b228faf32c4de05b535
+--- /dev/null
++++ b/tests/OfflineTestRunner.java
+@@ -0,0 +1,20 @@
++import org.junit.platform.launcher.core.LauncherFactory;
++import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
++import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
++import org.junit.platform.engine.discovery.DiscoverySelectors;
++
++public class OfflineTestRunner {
++    public static void main(String[] args) {
++        var builder = LauncherDiscoveryRequestBuilder.request();
++        for (String name : args) builder.selectors(DiscoverySelectors.selectClass(name));
++        var listener = new SummaryGeneratingListener();
++        var launcher = LauncherFactory.create();
++        launcher.registerTestExecutionListeners(listener);
++        launcher.execute(builder.build());
++        var writer = new java.io.PrintWriter(System.out, true);
++        listener.getSummary().printTo(writer);
++        listener.getSummary().printFailuresTo(writer);
++        listener.getSummary().getFailures().forEach(failure -> failure.getException().printStackTrace());
++        if (listener.getSummary().getTotalFailureCount() > 0) System.exit(1);
++    }
++}
+diff --git a/tests/README.md b/tests/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c71bd7aa48d0cf9ad1b42473bd264b1074c998a0
+--- /dev/null
++++ b/tests/README.md
+@@ -0,0 +1,47 @@
++# Offline regression tests
++
++From the repository root, run:
++
++```powershell
++./tests/run-offline.ps1
++```
++
++The script compiles **all API/core Java production sources**, the regression tests,
++and the existing initialization tests with `javac --release 17`, then runs JUnit.
++It never invokes Gradle, downloads dependencies, or calls live JM services. Network
++tests bind local HTTP servers only; fake node DNS resolves to `127.0.0.1`.
++
++Prerequisites:
++
++- A JDK with `javac` and `java` on `PATH`.
++- Previously built `jmcomic-core/build/classes/kotlin/main` (the Java/Kotlin API
++  references are circular; this script does not compile Kotlin).
++- Cached OkHttp 5.5.0, Okio 3.18.2, Kotlin stdlib 2.2.21 or 2.3.21, Gson, Jsoup,
++  Commons Lang, SLF4J, annotations, and a matching JUnit Jupiter/platform set.
++- `opentest4j` and `apiguardian-api` in the dependency cache, or supplied as JARs
++  through `-ExtraJars` (defaults to `$env:LOCALAPPDATA/Temp/opencode`).
++
++Optional parameters: `-DependencyCache`, `-ExtraJars`, `-OutputDirectory`. Outputs
++go to a dedicated temp directory, not the project's Gradle build output. Existing
++live-network/diagnostic tests are intentionally excluded.
++
++## Recovery and session boundaries
++
++- A bound API **GET** that fails with a network error can try other configured
++  nodes only when the current session still has its in-memory password.
++- Each candidate uses an empty, independent CookieJar, independently logs in,
++  and validates a newly signed GET before the current session is replaced.
++  Candidate failure leaves the previous session intact. The original POST is
++  never replayed and cannot trigger recovery. Cookie-only restored sessions do
++  not attempt passwordless recovery.
++- Session mutation/recovery is serialized; a failed old GET checks its session
++  generation before attempting recovery. This can make concurrent login/logout
++  wait for candidate login/read timeouts. It does not assume cookies are portable
++  between nodes.
++- The normal request CookieJar fences both load and save by session generation:
++  a response from an earlier session cannot overwrite current authentication.
++  Direct caller mutation through the exposed CookieManager is outside this fence.
++
++The local-node tests cover A becoming unreachable, B requiring independent
++authentication, no A cookie on B login, no POST recovery, failed candidate login,
++cookie-only sessions, and an old failure arriving after an account switch.
+diff --git a/tests/run-offline.ps1 b/tests/run-offline.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b968f2becd1dcac768bdb7ee6ff1d5b4dd31082
+--- /dev/null
++++ b/tests/run-offline.ps1
+@@ -0,0 +1,42 @@
++param(
++    [string]$DependencyCache = "$env:USERPROFILE/.gradle/caches/modules-2/files-2.1",
++    [string]$ExtraJars = "$env:LOCALAPPDATA/Temp/opencode",
++    [string]$OutputDirectory = "$env:LOCALAPPDATA/Temp/opencode/jm-offline-tests"
++)
++$ErrorActionPreference = 'Stop'
++$root = Split-Path $PSScriptRoot -Parent
++Push-Location $root
++try {
++    # This does not run Gradle or contact any remote service. Kotlin classes from
++    # a previous library build are needed for the Java/Kotlin circular API.
++    $kotlinClasses = 'jmcomic-core/build/classes/kotlin/main'
++    if (!(Test-Path $kotlinClasses)) { throw 'Existing core Kotlin build/classes are required; this script never invokes Gradle.' }
++    $jars = Get-ChildItem $DependencyCache -Recurse -Filter '*.jar' | Where-Object {
++        $_.FullName -match '\\(gson|commons-lang3|jsoup|slf4j-api|slf4j-simple|annotations|junit-jupiter-api|junit-jupiter-engine|junit-platform-engine|junit-platform-commons|junit-platform-launcher|opentest4j|apiguardian-api)\\' -or
++        $_.Name -in @('okhttp-jvm-5.5.0.jar','okio-jvm-3.18.2.jar','kotlin-stdlib-2.3.21.jar','kotlin-stdlib-2.2.21.jar','okhttp-java-net-cookiejar-5.5.0.jar')
++    }
++    $extra = @()
++    if (Test-Path $ExtraJars) {
++        $extra = @(Get-ChildItem $ExtraJars -Filter '*.jar' | Where-Object { $_.Name -match '^(opentest4j|apiguardian-api)-' })
++    }
++    $classpath = (@($kotlinClasses) + @($jars.FullName) + @($extra.FullName)) -join ';'
++    $tests = @(Get-ChildItem 'jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core' -Filter '*RegressionTest.java') +
++        @(Get-Item 'jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/RequestRetrySafetyTest.java',
++                    'jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ClientInitializationRetryTest.java')
++    $sources = @(Get-ChildItem 'jmcomic-api/src/main/java','jmcomic-core/src/main/java' -Recurse -Filter '*.java' | ForEach-Object { $_.FullName }) +
++        @($tests.FullName) + @("$PSScriptRoot/OfflineTestRunner.java")
++    New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
++    # An argument file avoids the Windows command-line length limit.
++    $argumentFile = Join-Path $OutputDirectory 'sources.txt'
++    $arguments = @('--release','17','-encoding','UTF-8','-cp',('"' + $classpath.Replace('\','/') + '"'),'-d',
++        ('"' + $OutputDirectory.Replace('\','/') + '"')) +
++        @($sources | ForEach-Object { '"' + $_.Replace('\','/') + '"' })
++    [System.IO.File]::WriteAllLines($argumentFile, $arguments, (New-Object System.Text.UTF8Encoding($false)))
++    & javac "@$argumentFile"
++    if ($LASTEXITCODE -ne 0) { throw 'Offline Java compilation failed. Check cached dependency versions.' }
++    $names = $tests | ForEach-Object { 'io.github.jukomu.jmcomic.core.' + $_.BaseName }
++    & java '-Dorg.slf4j.simpleLogger.defaultLogLevel=off' -cp ($OutputDirectory + ';' + $classpath) OfflineTestRunner $names
++    if ($LASTEXITCODE -ne 0) { throw 'Offline regression tests failed.' }
++} finally {
++    Pop-Location
++}

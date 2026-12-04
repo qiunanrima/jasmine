@@ -20,6 +20,7 @@ import eu.kanade.tachiyomi.util.storage.DiskUtil.NOMEDIA_FILE
 import eu.kanade.tachiyomi.util.storage.saveTo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +62,7 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.i18n.MR
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 
@@ -92,12 +94,33 @@ class Downloader(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var downloaderJob: Job? = null
+    private val runningLock = Any()
+    private var workerOwner: RunToken? = null
+    private val activeDownloadJobs = mutableMapOf<Job, Download>()
+    private val deletingMangaIds = mutableSetOf<Long>()
+
+    internal class RunToken
+
+    /** A replacement worker takes ownership of the existing download run. */
+    internal fun startForWorker(canStart: () -> Boolean = { true }): RunToken? = synchronized(runningLock) {
+        if (!canStart()) return@synchronized null
+        if (!isRunning && !start()) return@synchronized null
+        RunToken().also { workerOwner = it }
+    }
+
+    internal fun isRunning(token: RunToken): Boolean = synchronized(runningLock) {
+        workerOwner === token && isRunning
+    }
+
+    internal fun stop(token: RunToken, reason: String? = null) = synchronized(runningLock) {
+        if (workerOwner === token) stopLocked(reason, cancelWorker = false)
+    }
 
     /**
      * Whether the downloader is running.
      */
     val isRunning: Boolean
-        get() = downloaderJob?.isActive ?: false
+        get() = synchronized(runningLock) { downloaderJob?.isActive ?: false }
 
     /**
      * Whether the downloader is paused
@@ -118,25 +141,30 @@ class Downloader(
      *
      * @return true if the downloader is started, false otherwise.
      */
-    fun start(): Boolean {
+    fun start(): Boolean = synchronized(runningLock) {
         if (isRunning || queueState.value.isEmpty()) {
-            return false
+            return@synchronized false
         }
 
         val pending = queueState.value.filter { it.status != Download.State.DOWNLOADED }
+        if (pending.isEmpty()) return@synchronized false
         pending.forEach { if (it.status != Download.State.QUEUE) it.status = Download.State.QUEUE }
 
         isPaused = false
 
         launchDownloaderJob()
 
-        return pending.isNotEmpty()
+        true
     }
 
     /**
      * Stops the downloader.
      */
-    fun stop(reason: String? = null) {
+    fun stop(reason: String? = null) = synchronized(runningLock) {
+        stopLocked(reason, cancelWorker = true)
+    }
+
+    private fun stopLocked(reason: String?, cancelWorker: Boolean) {
         cancelDownloaderJob()
         queueState.value
             .filter { it.status == Download.State.DOWNLOADING }
@@ -155,13 +183,13 @@ class Downloader(
 
         isPaused = false
 
-        DownloadJob.stop(context)
+        if (cancelWorker) DownloadJob.stop(context)
     }
 
     /**
      * Pauses the downloader
      */
-    fun pause() {
+    fun pause() = synchronized(runningLock) {
         cancelDownloaderJob()
         queueState.value
             .filter { it.status == Download.State.DOWNLOADING }
@@ -172,7 +200,7 @@ class Downloader(
     /**
      * Removes everything from the queue.
      */
-    fun clearQueue() {
+    fun clearQueue() = synchronized(runningLock) {
         cancelDownloaderJob()
 
         internalClearQueue()
@@ -185,7 +213,8 @@ class Downloader(
     private fun launchDownloaderJob() {
         if (isRunning) return
 
-        downloaderJob = scope.launch {
+        downloaderJob = scope.launch(start = CoroutineStart.LAZY) {
+            val runJob = coroutineContext[Job]!!
             val activeDownloadsFlow = combine(
                 queueState,
                 downloadPreferences.parallelSourceLimit.changes(),
@@ -224,30 +253,51 @@ class Downloader(
 
                     val downloadsToStart = activeDownloads.filter { it !in downloadJobs }
                     downloadsToStart.forEach { download ->
-                        downloadJobs[download] = launchDownloadJob(download)
+                        synchronized(runningLock) {
+                            if (downloaderJob === runJob && download in queueState.value &&
+                                download.manga.id !in deletingMangaIds
+                            ) {
+                                downloadJobs[download] = launchDownloadJob(download, runJob)
+                            }
+                        }
                     }
                 }
             }
         }
+        downloaderJob?.start()
     }
 
-    private fun CoroutineScope.launchDownloadJob(download: Download) = launchIO {
-        try {
-            downloadChapter(download)
+    private fun stopRun(runJob: Job) = synchronized(runningLock) {
+        if (downloaderJob === runJob) stopLocked(reason = null, cancelWorker = false)
+    }
 
-            // Remove successful download from queue
-            if (download.status == Download.State.DOWNLOADED) {
-                removeFromQueue(download)
+    private fun CoroutineScope.launchDownloadJob(download: Download, runJob: Job): Job {
+        val job = launch(start = CoroutineStart.LAZY) {
+            try {
+                downloadChapter(download)
+
+                // Remove successful download from queue
+                if (download.status == Download.State.DOWNLOADED) {
+                    removeFromQueue(download)
+                }
+                if (areAllDownloadsFinished()) {
+                    stopRun(runJob)
+                }
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.ERROR, e)
+                notifier.onError(e.message)
+                stopRun(runJob)
             }
-            if (areAllDownloadsFinished()) {
-                stop()
-            }
-        } catch (e: Throwable) {
-            if (e is CancellationException) throw e
-            logcat(LogPriority.ERROR, e)
-            notifier.onError(e.message)
-            stop()
         }
+        activeDownloadJobs[job] = download
+        job.invokeOnCompletion {
+            synchronized(runningLock) {
+                activeDownloadJobs.remove(job)
+            }
+        }
+        job.start()
+        return job
     }
 
     /**
@@ -256,6 +306,7 @@ class Downloader(
     private fun cancelDownloaderJob() {
         downloaderJob?.cancel()
         downloaderJob = null
+        workerOwner = null
     }
 
     /**
@@ -397,9 +448,9 @@ class Downloader(
 
             // Only rename the directory if it's downloaded
             if (downloadPreferences.saveChaptersAsCBZ.get()) {
-                archiveChapter(mangaDir, chapterDirname, tmpDir)
+                archiveChapter(mangaDir, chapterDirname, tmpDir, pageList.size)
             } else {
-                tmpDir.renameTo(chapterDirname)
+                tmpDir.renameOrThrow(chapterDirname)
             }
             cache.addChapter(chapterDirname, mangaDir, download.manga)
 
@@ -485,7 +536,7 @@ class Downloader(
                         stream = file.openOutputStream(it.code == 206),
                     )
                     val extension = getImageExtension(it, file)
-                    file.renameTo("$filename.$extension")
+                    file.renameOrThrow("$filename.$extension")
                 }
             } catch (e: HttpException) {
                 if (e.code == 416) {
@@ -524,7 +575,7 @@ class Downloader(
             }
         }
         val extension = ImageUtil.findImageType(cacheFile.inputStream()) ?: return tmpFile
-        tmpFile.renameTo("$filename.${extension.extension}")
+        tmpFile.renameOrThrow("$filename.${extension.extension}")
         cacheFile.delete()
         return tmpFile
     }
@@ -605,19 +656,31 @@ class Downloader(
     /**
      * Archive the chapter pages as a CBZ.
      */
-    private fun archiveChapter(
+    internal fun archiveChapter(
         mangaDir: UniFile,
         dirname: String,
         tmpDir: UniFile,
+        expectedPages: Int,
+        writeArchive: (UniFile, List<UniFile>) -> Unit = { zip, files ->
+            ZipWriter(context, zip).use { writer -> files.forEach(writer::write) }
+        },
     ) {
+        val files = tmpDir.listFiles()?.toList() ?: throw IOException("Could not list downloaded images")
+        val images = files.filterNot { it.name in listOf(COMIC_INFO_FILE, NOMEDIA_FILE) }
+        val digits = expectedPages.toString().length.coerceAtLeast(3)
+        val complete = expectedPages > 0 && images.all {
+            it.isFile && it.length() > 0 && it.name?.endsWith(".tmp") == false
+        } && (1..expectedPages).all { page ->
+            val prefix = "%0${digits}d".format(Locale.ENGLISH, page)
+            images.any { isDownloadedPageImage(it.name.orEmpty(), prefix) }
+        } && images.count {
+            val name = it.name.orEmpty()
+            !name.contains("__") || name.endsWith("__001.jpg")
+        } == expectedPages
+        if (!complete) throw IOException("Downloaded images are incomplete")
         val zip = mangaDir.createFile("$dirname.cbz$TMP_DIR_SUFFIX")!!
-        ZipWriter(context, zip).use { writer ->
-            tmpDir.listFiles()?.forEach { file ->
-                writer.write(file)
-            }
-        }
-        zip.renameTo("$dirname.cbz")
-        tmpDir.delete()
+        writeArchive(zip, files)
+        commitChapterArchive(zip, "$dirname.cbz", tmpDir)
     }
 
     /**
@@ -660,13 +723,14 @@ class Downloader(
         return queueState.value.none { it.status.value <= Download.State.DOWNLOADING.value }
     }
 
-    private fun addAllToQueue(downloads: List<Download>) {
+    private fun addAllToQueue(downloads: List<Download>) = synchronized(runningLock) {
+        val accepted = downloads.filterNot { it.manga.id in deletingMangaIds }
         _queueState.update {
-            downloads.forEach { download ->
+            accepted.forEach { download ->
                 download.status = Download.State.QUEUE
             }
-            store.addAll(downloads)
-            it + downloads
+            store.addAll(accepted)
+            it + accepted
         }
     }
 
@@ -698,8 +762,37 @@ class Downloader(
         removeFromQueueIf { it.chapter.id in chapterIds }
     }
 
+    internal fun removeChaptersPreservingRun(chapters: List<Chapter>) = synchronized(runningLock) {
+        val wasRunning = isRunning
+        val previousOwner = workerOwner
+        if (wasRunning) pause()
+        removeFromQueue(chapters)
+        if (wasRunning && queueState.value.isNotEmpty()) {
+            start()
+            workerOwner = previousOwner
+        }
+    }
+
     fun removeFromQueue(manga: Manga) {
         removeFromQueueIf { it.manga.id == manga.id }
+    }
+
+    internal suspend fun removeFromQueueAndAwait(manga: Manga) {
+        val jobs = synchronized(runningLock) {
+            deletingMangaIds += manga.id
+            val active = activeDownloadJobs.filterValues { it.manga.id == manga.id }.keys.toList()
+            removeFromQueue(manga)
+            active.forEach { it.cancel() }
+            if (queueState.value.isEmpty()) stopLocked(reason = null, cancelWorker = false)
+            active
+        }
+        // Do not hold the lifecycle lock while jobs run their completion callbacks.
+        jobs.forEach { it.join() }
+    }
+
+    internal fun finishMangaDeletion(manga: Manga) = synchronized(runningLock) {
+        deletingMangaIds.remove(manga.id)
+        Unit
     }
 
     private fun internalClearQueue() {
@@ -714,13 +807,14 @@ class Downloader(
         }
     }
 
-    fun updateQueue(downloads: List<Download>) {
+    fun updateQueue(downloads: List<Download>) = synchronized(runningLock) {
         val wasRunning = isRunning
+        val previousOwner = workerOwner
 
         if (downloads.isEmpty()) {
             clearQueue()
             stop()
-            return
+            return@synchronized
         }
 
         pause()
@@ -729,6 +823,7 @@ class Downloader(
 
         if (wasRunning) {
             start()
+            workerOwner = previousOwner
         }
     }
 
@@ -742,3 +837,14 @@ class Downloader(
 
 // Arbitrary minimum required space to start a download: 200 MB
 private const val MIN_DISK_SPACE = 200L * 1024 * 1024
+
+internal fun UniFile.renameOrThrow(name: String) {
+    if (!renameTo(name)) {
+        throw IOException("Could not rename download to $name")
+    }
+}
+
+internal fun commitChapterArchive(archive: UniFile, name: String, imageDirectory: UniFile) {
+    archive.renameOrThrow(name)
+    imageDirectory.delete()
+}

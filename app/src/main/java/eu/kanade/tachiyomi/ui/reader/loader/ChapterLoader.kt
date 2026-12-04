@@ -43,6 +43,8 @@ class ChapterLoader(
         withIOContext {
             logcat { "Loading pages for ${chapter.chapter.name}" }
             try {
+                chapter.pageLoader?.recycle()
+                chapter.pageLoader = null
                 val loader = getPageLoader(chapter)
                 chapter.pageLoader = loader
 
@@ -61,6 +63,8 @@ class ChapterLoader(
 
                 chapter.state = ReaderChapter.State.Loaded(pages)
             } catch (e: Throwable) {
+                chapter.pageLoader?.recycle()
+                chapter.pageLoader = null
                 chapter.state = ReaderChapter.State.Error(e)
                 throw e
             }

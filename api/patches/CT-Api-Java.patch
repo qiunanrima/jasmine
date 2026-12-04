@@ -1,0 +1,899 @@
+diff --git a/src/main/kotlin/com/ctapi/CTAsyncClient.kt b/src/main/kotlin/com/ctapi/CTAsyncClient.kt
+index 700ab585a064b9a6f1e852098862f5d494255fbc..ee01a2821f73f3341364575194dcfbd0ad25700f 100644
+--- a/src/main/kotlin/com/ctapi/CTAsyncClient.kt
++++ b/src/main/kotlin/com/ctapi/CTAsyncClient.kt
+@@ -6,6 +6,7 @@ import com.ctapi.models.CTPageList
+ import com.ctapi.models.CTPost
+ import com.ctapi.models.CTPostDetail
+ import java.util.concurrent.CompletableFuture
++import com.ctapi.CTClient.ResponseText
+ 
+ /**
+  * [CTClient] 的异步非阻塞客户端封装。所有方法均返回 [CompletableFuture]，
+@@ -15,6 +16,9 @@ import java.util.concurrent.CompletableFuture
+  */
+ class CTAsyncClient internal constructor(private val client: CTClient) {
+ 
++    private fun <T> CTResult<ResponseText>.parse(parser: (String, String) -> T): CTResult<T> =
++        with(client) { this@parse.parse(parser) }
++
+     /**
+      * 异步获取最新发布的 Cosplay 文章列表。
+      */
+@@ -22,11 +26,11 @@ class CTAsyncClient internal constructor(private val client: CTClient) {
+     fun getLatestPosts(page: Int = 1): CompletableFuture<CTResult<CTPageList<CTPost>>> {
+         val path = if (page <= 1) "" else "page/$page/"
+         val request = client.buildRequest(path)
+-        return client.executeCallAsync(client.rawHttpClient.newCall(request))
++        return client.executeCallAsync(client.newCall(request))
+             .thenApply { result ->
+                 when {
+                     result.isSuccess -> {
+-                        result.map { html -> CTParser.parsePostList(html, page) }
++                        result.parse { html, url -> CTParser.parsePostList(html, page, url) }
+                     }
+                     page > 1 && result.getFailureOrNull()?.httpCode == 404 -> {
+                         CTResult.Success(
+@@ -68,11 +72,11 @@ class CTAsyncClient internal constructor(private val client: CTClient) {
+             "range" to range,
+             "embed" to "true",
+             "_embed" to "wp:featuredmedia",
+-            "_fields" to "title,link,_embedded,_links.wp:featuredmedia",
++            "_fields" to "id,date,title,link,_embedded,_links.wp:featuredmedia",
+         )
+         val request = client.buildRequest(CTConstants.POPULAR_POSTS_ENDPOINT, query)
+-        return client.executeCallAsync(client.rawHttpClient.newCall(request))
+-            .thenApply { result -> result.map { json -> CTParser.parsePopularPosts(json, safePage, limit) } }
++        return client.executeCallAsync(client.newCall(request))
++            .thenApply { result -> result.parse { json, _ -> CTParser.parsePopularPosts(json, safePage, limit) } }
+     }
+ 
+     /**
+@@ -106,11 +110,11 @@ class CTAsyncClient internal constructor(private val client: CTClient) {
+         val path = query.buildPath()
+         val queryMap = query.toQueryMap()
+         val request = client.buildRequest(path, queryMap)
+-        return client.executeCallAsync(client.rawHttpClient.newCall(request))
++        return client.executeCallAsync(client.newCall(request))
+             .thenApply { result ->
+                 when {
+                     result.isSuccess -> {
+-                        result.map { html -> CTParser.parsePostList(html, query.page) }
++                        result.parse { html, url -> CTParser.parsePostList(html, query.page, url) }
+                     }
+                     result.getFailureOrNull()?.httpCode == 404 -> {
+                         CTResult.Success(
+@@ -165,9 +169,8 @@ class CTAsyncClient internal constructor(private val client: CTClient) {
+     fun getPostDetail(postUrlOrSlug: String): CompletableFuture<CTResult<CTPostDetail>> {
+         val path = client.resolvePostPath(postUrlOrSlug)
+         val request = client.buildRequest(path)
+-        val fallbackUrl = client.config.normalizedBaseUrl() + path
+-        return client.executeCallAsync(client.rawHttpClient.newCall(request))
+-            .thenApply { result -> result.map { html -> CTParser.parsePostDetail(html, fallbackUrl) } }
++        return client.executeCallAsync(client.newCall(request))
++            .thenApply { result -> result.parse { html, url -> CTParser.parsePostDetail(html, url) } }
+     }
+ 
+     /**
+@@ -188,9 +191,9 @@ class CTAsyncClient internal constructor(private val client: CTClient) {
+             return CompletableFuture.completedFuture(CTResult.Success(client.cachedCategories))
+         }
+         val request = client.buildRequest(CTConstants.EXPLORE_CATEGORIES_PATH)
+-        return client.executeCallAsync(client.rawHttpClient.newCall(request))
++        return client.executeCallAsync(client.newCall(request))
+             .thenApply { result ->
+-                result.map { html ->
++                result.parse { html, _ ->
+                     val parsed = CTParser.parseCategories(html)
+                     if (parsed.isNotEmpty()) {
+                         client.updateCachedCategories(parsed)
+diff --git a/src/main/kotlin/com/ctapi/CTClient.kt b/src/main/kotlin/com/ctapi/CTClient.kt
+index de7c4509cc429792470f70b7e3cdc506a2ed0a76..ae4e9271b761c34ea2f0ffa0318280e684d8cc76 100644
+--- a/src/main/kotlin/com/ctapi/CTClient.kt
++++ b/src/main/kotlin/com/ctapi/CTClient.kt
+@@ -26,12 +26,18 @@ import java.util.concurrent.CompletableFuture
+ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+ 
+     /** 当前配置（可运行时替换）。 / Current configuration (replaceable at runtime). */
+-    @Volatile
+-    var config: CTConfig = config
+-        private set
++    private data class State(val config: CTConfig, val client: OkHttpClient)
+ 
+     @Volatile
+-    private var httpClient: OkHttpClient = buildHttpClient(config)
++    private var state = createState(config)
++
++    val config: CTConfig get() = state.config
++    private val httpClient: OkHttpClient get() = state.client
++
++    private fun createState(config: CTConfig): State {
++        val snapshot = config.copy(dnsIps = java.util.Collections.unmodifiableList(ArrayList(config.dnsIps)))
++        return State(snapshot, buildHttpClient(snapshot))
++    }
+ 
+     /** 获取底层的 OkHttpClient 实例。 / Raw OkHttpClient instance. */
+     val rawHttpClient: OkHttpClient
+@@ -64,8 +70,7 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+ 
+     /** 替换当前配置。 / Replaces the active configuration. */
+     fun updateConfig(newConfig: CTConfig) {
+-        config = newConfig
+-        httpClient = buildHttpClient(newConfig)
++        state = createState(newConfig)
+     }
+ 
+     private fun buildHttpClient(cfg: CTConfig): OkHttpClient {
+@@ -87,7 +92,7 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     }
+ 
+     /** 构造带查询参数的完整 URL。 */
+-    private fun buildUrl(path: String, query: Map<String, String> = emptyMap()): HttpUrl {
++    private fun buildUrl(path: String, query: Map<String, String>, config: CTConfig): HttpUrl {
+         val cleanPath = path.removePrefix("/")
+         val fullUrlStr = config.normalizedBaseUrl() + cleanPath
+         val url = fullUrlStr.toHttpUrlOrNull()
+@@ -105,8 +110,11 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+         query: Map<String, String> = emptyMap(),
+         method: String = "GET",
+     ): Request {
+-        val url = buildUrl(path, query)
++        val snapshot = state
++        val config = snapshot.config
++        val url = buildUrl(path, query, config)
+         return Request.Builder()
++            .tag(State::class.java, snapshot)
+             .url(url)
+             .method(method, null)
+             .header("User-Agent", config.userAgent)
+@@ -117,7 +125,12 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     }
+ 
+     /** 执行请求并获取纯文本响应。 */
+-    internal fun executeCall(call: Call): CTResult<String> {
++    internal fun newCall(request: Request): Call =
++        (request.tag(State::class.java) ?: state).client.newCall(request)
++
++    internal data class ResponseText(val body: String, val url: String)
++
++    internal fun executeCall(call: Call): CTResult<ResponseText> {
+         return try {
+             call.execute().use { response ->
+                 val body = response.body?.string() ?: ""
+@@ -128,7 +141,7 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+                         rawBody = body,
+                     )
+                 } else {
+-                    CTResult.Success(body, response.code)
++                    CTResult.Success(ResponseText(body, response.request.url.toString()), response.code)
+                 }
+             }
+         } catch (t: Throwable) {
+@@ -137,8 +150,8 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     }
+ 
+     /** 异步执行请求。 */
+-    internal fun executeCallAsync(call: Call): CompletableFuture<CTResult<String>> {
+-        val future = CompletableFuture<CTResult<String>>()
++    internal fun executeCallAsync(call: Call): CompletableFuture<CTResult<ResponseText>> {
++        val future = CompletableFuture<CTResult<ResponseText>>()
+         call.enqueue(object : okhttp3.Callback {
+             override fun onFailure(call: Call, e: IOException) {
+                 future.complete(CTResult.Failure(httpCode = null, message = e.message, cause = e))
+@@ -157,7 +170,7 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+                                 )
+                             )
+                         } else {
+-                            future.complete(CTResult.Success(body, res.code))
++                            future.complete(CTResult.Success(ResponseText(body, res.request.url.toString()), res.code))
+                         }
+                     }
+                 } catch (t: Throwable) {
+@@ -168,6 +181,15 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+         return future
+     }
+ 
++    internal fun <T> CTResult<ResponseText>.parse(parser: (String, String) -> T): CTResult<T> = when (this) {
++        is CTResult.Failure -> this
++        is CTResult.Success -> try {
++            CTResult.Success(parser(data.body, data.url), httpCode)
++        } catch (e: Exception) {
++            CTResult.Failure(httpCode, "INVALID_RESPONSE", e.message, data.body, e)
++        }
++    }
++
+     // region 业务接口 / API Methods -----------------------------------------------------------------
+ 
+     /**
+@@ -179,10 +201,10 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     fun getLatestPosts(page: Int = 1): CTResult<CTPageList<CTPost>> {
+         val path = if (page <= 1) "" else "page/$page/"
+         val request = buildRequest(path)
+-        val result = executeCall(httpClient.newCall(request))
++        val result = executeCall(newCall(request))
+         return when {
+             result.isSuccess -> {
+-                result.map { html -> CTParser.parsePostList(html, page) }
++                result.parse { html, url -> CTParser.parsePostList(html, page, url) }
+             }
+             page > 1 && result.getFailureOrNull()?.httpCode == 404 -> {
+                 // 翻页超出总页数时 WordPress 原生返回 404，优雅降级为空列表
+@@ -228,11 +250,11 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+             "range" to range,
+             "embed" to "true",
+             "_embed" to "wp:featuredmedia",
+-            "_fields" to "title,link,_embedded,_links.wp:featuredmedia",
++            "_fields" to "id,date,title,link,_embedded,_links.wp:featuredmedia",
+         )
+         val request = buildRequest(CTConstants.POPULAR_POSTS_ENDPOINT, query)
+-        val result = executeCall(httpClient.newCall(request))
+-        return result.map { json -> CTParser.parsePopularPosts(json, safePage, limit) }
++        val result = executeCall(newCall(request))
++        return result.parse { json, _ -> CTParser.parsePopularPosts(json, safePage, limit) }
+     }
+ 
+     /**
+@@ -277,10 +299,10 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+         val path = query.buildPath()
+         val queryMap = query.toQueryMap()
+         val request = buildRequest(path, queryMap)
+-        val result = executeCall(httpClient.newCall(request))
++        val result = executeCall(newCall(request))
+         return when {
+             result.isSuccess -> {
+-                result.map { html -> CTParser.parsePostList(html, query.page) }
++                result.parse { html, url -> CTParser.parsePostList(html, query.page, url) }
+             }
+             result.getFailureOrNull()?.httpCode == 404 -> {
+                 // WordPress 特性：当搜索无结果、或者翻页超出最大页码时，原生返回 HTTP 404
+@@ -347,9 +369,8 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     fun getPostDetail(postUrlOrSlug: String): CTResult<CTPostDetail> {
+         val path = resolvePostPath(postUrlOrSlug)
+         val request = buildRequest(path)
+-        val result = executeCall(httpClient.newCall(request))
+-        val fallbackUrl = config.normalizedBaseUrl() + path
+-        return result.map { html -> CTParser.parsePostDetail(html, fallbackUrl) }
++        val result = executeCall(newCall(request))
++        return result.parse { html, url -> CTParser.parsePostDetail(html, url) }
+     }
+ 
+     /**
+@@ -373,8 +394,8 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+             return CTResult.Success(_cachedCategories)
+         }
+         val request = buildRequest(CTConstants.EXPLORE_CATEGORIES_PATH)
+-        val result = executeCall(httpClient.newCall(request))
+-        return result.map { html ->
++        val result = executeCall(newCall(request))
++        return result.parse { html, _ ->
+             val list = CTParser.parseCategories(html)
+             if (list.isNotEmpty()) {
+                 _cachedCategories = list
+@@ -414,16 +435,12 @@ class CTClient @JvmOverloads constructor(config: CTConfig = CTConfig()) {
+     }
+ 
+     internal fun resolvePostPath(input: String): String {
+-        var clean = input.trim()
+-        if (clean.contains(".com/")) {
+-            clean = clean.substringAfter(".com/")
+-        } else if (clean.startsWith("https://") || clean.startsWith("http://")) {
+-            val slash = clean.indexOf('/', 8)
+-            clean = if (slash >= 0) clean.substring(slash + 1) else clean
+-        }
+-        if (clean.startsWith("/")) clean = clean.substring(1)
+-        if (!clean.endsWith("/")) clean = "$clean/"
+-        return clean
++        val clean = input.trim()
++        val url = clean.toHttpUrlOrNull()
++            ?: ("https://placeholder.invalid/" + clean.removePrefix("/")).toHttpUrlOrNull()
++            ?: error("Invalid post URL: $input")
++        val path = url.encodedPath.let { if (it.endsWith("/")) it else "$it/" }
++        return path.removePrefix("/") + (url.encodedQuery?.let { "?$it" } ?: "")
+     }
+ 
+     companion object {
+diff --git a/src/main/kotlin/com/ctapi/CTDownloader.kt b/src/main/kotlin/com/ctapi/CTDownloader.kt
+index c1dec2a93c6acb0ec069cc9d231b316f1ba1e841..40875d0440d91c737972da03555e264d510f276f 100644
+--- a/src/main/kotlin/com/ctapi/CTDownloader.kt
++++ b/src/main/kotlin/com/ctapi/CTDownloader.kt
+@@ -9,6 +9,8 @@ import java.io.IOException
+ import java.nio.file.AtomicMoveNotSupportedException
+ import java.nio.file.Files
+ import java.nio.file.StandardCopyOption
++import java.security.MessageDigest
++import java.util.regex.Matcher
+ import java.util.UUID
+ import java.util.concurrent.CompletableFuture
+ import java.util.concurrent.ConcurrentHashMap
+@@ -76,7 +78,9 @@ object CTDownloader {
+     @JvmOverloads
+     fun sanitizeFilename(input: String?, replacement: String = "_"): String {
+         if (input.isNullOrEmpty()) return ""
+-        return ILLEGAL_CHARACTERS_PATTERN.matcher(input).replaceAll(replacement).trim()
++        val safeReplacement = ILLEGAL_CHARACTERS_PATTERN.matcher(replacement).replaceAll("_")
++        return ILLEGAL_CHARACTERS_PATTERN.matcher(input).replaceAll(Matcher.quoteReplacement(safeReplacement))
++            .trim().trimEnd('.', ' ').takeUnless { it == "." || it == ".." } ?: ""
+     }
+ 
+     /**
+@@ -244,12 +248,29 @@ object CTDownloader {
+         saveMetadata: Boolean = true,
+         client: OkHttpClient = defaultHttpClient,
+     ): File {
+-        val folderName = sanitizeFilename(post.title).ifEmpty { "post_${post.slug}" }
+-        val targetDir = File(parentDir, folderName)
++        val source = post.url.trim().also { require(it.isNotEmpty()) { "Post URL is required for download identity" } }
++        val identity = MessageDigest.getInstance("SHA-256").digest(source.toByteArray(Charsets.UTF_8))
++            .joinToString("") { "%02x".format(it) }
++        val folderName = sanitizeFilename(post.title).take(100).ifEmpty { "post" } + "_$identity"
++        val root = parentDir.canonicalFile
++        val targetDir = File(root, folderName).canonicalFile
++        require(targetDir.toPath().startsWith(root.toPath()) && targetDir != root) { "Download path escapes parent directory" }
+         if (!targetDir.exists()) {
+             targetDir.mkdirs()
+         }
+ 
++        // A manifest is required even when metadata is disabled. Never resume unknown files.
++        val manifest = File(targetDir, ".ct-source")
++        val expectedSource = source + "\n" + post.getImageUrls().joinToString("\n")
++        synchronized(this) {
++            if (manifest.exists()) {
++                require(manifest.readText(Charsets.UTF_8) == expectedSource) { "Download source or image list changed" }
++            } else {
++                require(targetDir.listFiles()?.isEmpty() == true) { "Cannot resume an unverified directory" }
++                writeAtomically(manifest, expectedSource.toByteArray(Charsets.UTF_8))
++            }
++        }
++
+         // 写入元数据文本
+         if (saveMetadata) {
+             val infoFile = File(targetDir, "info.txt")
+diff --git a/src/main/kotlin/com/ctapi/CTParser.kt b/src/main/kotlin/com/ctapi/CTParser.kt
+index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..9eccc951bb73ea1ddcda666c5507cd3543dafb70 100644
+--- a/src/main/kotlin/com/ctapi/CTParser.kt
++++ b/src/main/kotlin/com/ctapi/CTParser.kt
+@@ -12,6 +12,7 @@ import com.google.gson.JsonParser
+ import org.jsoup.Jsoup
+ import org.jsoup.nodes.Document
+ import org.jsoup.nodes.Element
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+ import java.util.regex.Pattern
+ 
+ /**
+@@ -28,11 +29,12 @@ internal object CTParser {
+     /**
+      * 解析列表页 HTML（首页、分类页、标签页、搜索结果页）。
+      */
+-    fun parsePostList(html: String, currentPage: Int = 1): CTPageList<CTPost> {
+-        val document: Document = Jsoup.parse(html)
++    fun parsePostList(html: String, currentPage: Int = 1, baseUrl: String = CTConstants.DEFAULT_BASE_URL): CTPageList<CTPost> {
++        val document: Document = Jsoup.parse(html, baseUrl)
++        val allowedHosts = setOfNotNull(baseUrl.toHttpUrlOrNull()?.host, CTConstants.DEFAULT_BASE_URL.toHttpUrlOrNull()?.host)
+ 
+         // 快速检查搜索无结果（Nothing Found / search-no-results）页面，直接返回空列表
+-        if (document.selectFirst(".no-results, .not-found, body.search-no-results") != null) {
++        if (document.selectFirst(".no-results, body.search-no-results") != null) {
+             return CTPageList(
+                 items = emptyList(),
+                 currentPage = currentPage,
+@@ -58,12 +60,12 @@ internal object CTParser {
+         val seenUrls = mutableSetOf<String>()
+ 
+         for (box in targetElements) {
+-            val linkEl = box.selectFirst("h5 a, .post-title a") ?: box.selectFirst("a[href*='cosplaytele.com']")
++            val linkEl = box.selectFirst("h5 a, .post-title a") ?: box.selectFirst("a[href]")
+             if (linkEl == null) continue
+ 
+             val title = unescapeHtml(linkEl.text().trim())
+             val url = linkEl.attr("abs:href").trim()
+-            if (url.isEmpty() || !url.contains("cosplaytele.com")) continue
++            if (url.toHttpUrlOrNull()?.host !in allowedHosts || title.isEmpty()) continue
+             if (!seenUrls.add(url)) continue
+ 
+             val slug = extractSlug(url)
+@@ -74,7 +76,7 @@ internal object CTParser {
+                 val dataSrc = it.attr("data-src").trim()
+                 if (dataSrc.isNotEmpty()) dataSrc else it.attr("src").trim()
+             }?.takeIf { it.isNotEmpty() }
+-            val thumbUrl = rawThumbUrl?.let { normalizeImageUrl(it) } ?: rawThumbUrl
++            val thumbUrl = rawThumbUrl?.let { absoluteHttpUrl(document, it) }?.let { normalizeImageUrl(it) }
+ 
+             // 提取摘要
+             val excerpt = box.selectFirst(".from_the_blog_excerpt, p")?.text()?.trim()
+@@ -101,6 +103,8 @@ internal object CTParser {
+             )
+         }
+ 
++        require(posts.isNotEmpty()) { "Unrecognized post list response" }
++
+         // 解析分页
+         val hasNextPage = document.selectFirst(".next.page-number, a.next") != null
+         var maxPage: Int? = null
+@@ -134,11 +138,15 @@ internal object CTParser {
+      */
+     fun parsePostDetail(html: String, fallbackUrl: String): CTPostDetail {
+         val document: Document = Jsoup.parse(html, fallbackUrl)
++        require(document.selectFirst(".entry-title")?.text()?.isNotBlank() == true &&
++            document.selectFirst(".entry-content, article .post-content") != null) {
++            "Unrecognized post detail response"
++        }
+ 
+         val title = unescapeHtml(
+             document.selectFirst(".entry-title, h1")?.text()?.trim() ?: document.title().trim()
+         )
+-        val canonicalUrl = document.selectFirst("link[rel='canonical']")?.attr("href")?.trim()
++        val canonicalUrl = document.selectFirst("link[rel='canonical']")?.attr("abs:href")?.trim()
+             ?.takeIf { it.isNotEmpty() } ?: fallbackUrl
+         val slug = extractSlug(canonicalUrl)
+ 
+@@ -168,7 +176,7 @@ internal object CTParser {
+         }
+ 
+         // 规范化封面图链接（去除 -scaled_banner 等缩放裁剪后缀，还原原图）
+-        val cleanCoverUrl = coverUrl?.let { normalizeImageUrl(it) } ?: coverUrl
++        val cleanCoverUrl = coverUrl?.let { absoluteHttpUrl(document, it) }?.let { normalizeImageUrl(it) }
+ 
+         // 发布与更新时间
+         val publishedTime = document.selectFirst("time.entry-date, time.published")?.let {
+@@ -263,10 +271,10 @@ internal object CTParser {
+             galleryFigures.forEachIndexed { index, fig ->
+                 val a = fig.selectFirst("a")
+                 val img = fig.selectFirst("img")
+-                val rawFullUrl = a?.attr("href")?.trim()?.takeIf { isImageUrl(it) }
+-                    ?: img?.attr("src")?.trim()
++                val rawFullUrl = a?.attr("href")?.trim()?.let { absoluteHttpUrl(document, it) }?.takeIf { isImageUrl(it) }
++                    ?: img?.let { it.attr("data-src").ifEmpty { it.attr("src") } }?.let { absoluteHttpUrl(document, it) }
+                 val fullUrl = rawFullUrl?.let { normalizeImageUrl(it) } ?: rawFullUrl
+-                val thumb = img?.attr("src")?.trim()
++                val thumb = img?.let { it.attr("data-src").ifEmpty { it.attr("src") } }?.let { absoluteHttpUrl(document, it) }
+                 val caption = fig.selectFirst(".gallery-caption")?.text()?.trim()
+                 val width = img?.attr("width")?.toIntOrNull()
+                 val height = img?.attr("height")?.toIntOrNull()
+@@ -287,8 +295,8 @@ internal object CTParser {
+         } else {
+             // 兼容普通相册形式（严格限定在 article / .entry-content 内，严禁抓取外部推荐）
+             document.select(".entry-content img, article .post-content img").forEachIndexed { index, img ->
+-                val rawSrc = img.attr("data-src").ifEmpty { img.attr("src") }.trim()
+-                if (rawSrc.isNotEmpty() && isImageUrl(rawSrc)) {
++                val rawSrc = absoluteHttpUrl(document, img.attr("data-src").ifEmpty { img.attr("src") }.trim())
++                if (rawSrc != null && isImageUrl(rawSrc)) {
+                     val fullUrl = normalizeImageUrl(rawSrc)
+                     rawImages.add(
+                         CTImage(
+@@ -342,6 +350,10 @@ internal object CTParser {
+             images.size
+         }
+ 
++        require(images.isNotEmpty() || videoEmbeds.isNotEmpty() || downloadLinks.isNotEmpty()) {
++            "Post detail contains no gallery, video or download links"
++        }
++
+         return CTPostDetail(
+             id = postId,
+             title = title,
+@@ -375,34 +387,35 @@ internal object CTParser {
+      */
+     fun parsePopularPosts(json: String, page: Int = 1, limit: Int = 20): CTPageList<CTPost> {
+         val root = JsonParser.parseString(json)
+-        if (!root.isJsonArray) {
+-            return CTPageList(emptyList(), page, false, 1)
+-        }
++        require(root.isJsonArray) { "Expected popular posts array" }
+ 
+         val array = root.asJsonArray
+         val posts = mutableListOf<CTPost>()
+ 
+         for (elem in array) {
+-            if (!elem.isJsonObject) continue
++            require(elem.isJsonObject) { "Invalid popular post" }
+             val obj = elem.asJsonObject
+ 
+-            val link = obj.get("link")?.asString?.trim() ?: continue
++            val linkValue = obj.get("link")
++            require(linkValue != null && linkValue.isJsonPrimitive && linkValue.asJsonPrimitive.isString) { "Invalid popular post link" }
++            val link = linkValue.asString.trim()
++            require(link.toHttpUrlOrNull() != null) { "Invalid popular post URL" }
+             val titleObj = obj.getAsJsonObject("title")
+             val title = unescapeHtml(titleObj?.get("rendered")?.asString?.trim() ?: "")
++            require(title.isNotEmpty()) { "Missing popular post title" }
+             val slug = extractSlug(link)
+ 
+             var thumbUrl: String? = null
+-            var postDate: String? = null
+-            var postId: Long? = null
++            val postDate = obj.get("date")?.takeUnless { it.isJsonNull }?.asString
++            val postId = obj.get("id")?.takeUnless { it.isJsonNull }?.asLong
+ 
+             val embedded = obj.getAsJsonObject("_embedded")
+             if (embedded != null) {
+                 val featuredMedia = embedded.getAsJsonArray("wp:featuredmedia")
+                 if (featuredMedia != null && featuredMedia.size() > 0) {
+                     val mediaObj = featuredMedia[0].asJsonObject
+-                    thumbUrl = mediaObj.get("source_url")?.asString?.trim()
+-                    postDate = mediaObj.get("date")?.asString?.trim()
+-                    postId = mediaObj.get("id")?.asLong
++                    thumbUrl = mediaObj.get("source_url")?.takeUnless { it.isJsonNull }?.asString?.trim()
++                        ?.toHttpUrlOrNull()?.toString()
+                 }
+             }
+ 
+@@ -454,7 +467,7 @@ internal object CTParser {
+     }
+ 
+     private fun extractSlug(url: String): String {
+-        val clean = url.trim().removeSuffix("/")
++        val clean = (url.toHttpUrlOrNull()?.encodedPath ?: url.trim()).removeSuffix("/")
+         val lastSlash = clean.lastIndexOf('/')
+         return if (lastSlash >= 0) clean.substring(lastSlash + 1) else clean
+     }
+@@ -537,8 +550,12 @@ internal object CTParser {
+                 clean.endsWith(".webp") || clean.endsWith(".gif") || clean.endsWith(".avif")
+     }
+ 
++    private fun absoluteHttpUrl(document: Document, value: String): String? {
++        if (value.isBlank()) return null
++        return document.baseUri().toHttpUrlOrNull()?.resolve(value)?.toString()
++    }
++
+     fun unescapeHtml(text: String): String {
+         return org.jsoup.parser.Parser.unescapeEntities(text, false)
+     }
+ }
+-
+diff --git a/src/test/kotlin/com/ctapi/CTClientTest.kt b/src/test/kotlin/com/ctapi/CTClientTest.kt
+index 68a6fd27213d78d70f7b56a4b4d53f60cabbd77f..e63b1f6c12cae25316fb286c8c013d19f13c1db2 100644
+--- a/src/test/kotlin/com/ctapi/CTClientTest.kt
++++ b/src/test/kotlin/com/ctapi/CTClientTest.kt
+@@ -112,7 +112,8 @@ class CTClientTest {
+         assertEquals("popular-post-1", post.slug)
+         assertEquals("https://cosplaytele.com/uploads/popular-thumb.webp", post.thumbnailUrl)
+         assertEquals(80, post.photosCount)
+-        assertEquals(9991L, post.id)
++        assertEquals(null, post.id)
++        assertEquals(null, post.date)
+ 
+         val req = server.takeRequest()
+         assertTrue(req.url.encodedPath.contains("wp-json/wordpress-popular-posts/v1/popular-posts"))
+diff --git a/src/test/kotlin/com/ctapi/CTOfflineRegression.kt b/src/test/kotlin/com/ctapi/CTOfflineRegression.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..daf0cbb7e0cb5d44d27970c96cd772e413d40fa9
+--- /dev/null
++++ b/src/test/kotlin/com/ctapi/CTOfflineRegression.kt
+@@ -0,0 +1,147 @@
++package com.ctapi
++
++import com.ctapi.models.CTImage
++import com.ctapi.models.CTPostDetail
++import com.sun.net.httpserver.HttpServer
++import java.io.File
++import java.net.InetSocketAddress
++import java.nio.file.Files
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicInteger
++
++/** Standalone offline regression runner; uses only loopback HTTP and existing runtime dependencies. */
++object CTOfflineRegression {
++    @JvmStatic
++    fun main(args: Array<String>) {
++        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
++        var body = ""
++        var redirect: String? = null
++        var lastQuery: String? = null
++        val imageRequests = AtomicInteger()
++        server.createContext("/") { exchange ->
++            lastQuery = exchange.requestURI.rawQuery
++            val location = redirect
++            if (location != null && exchange.requestURI.path != location) {
++                exchange.responseHeaders.add("Location", location)
++                exchange.sendResponseHeaders(302, -1)
++            } else {
++                val bytes = if (exchange.requestURI.path.endsWith(".webp")) {
++                    imageRequests.incrementAndGet()
++                    exchange.requestURI.path.toByteArray()
++                } else body.toByteArray(Charsets.UTF_8)
++                exchange.sendResponseHeaders(200, bytes.size.toLong())
++                exchange.responseBody.use { it.write(bytes) }
++            }
++            exchange.close()
++        }
++        server.start()
++        val root = Files.createTempDirectory("ct-offline-").toFile()
++        val usedClients = mutableSetOf<okhttp3.OkHttpClient>()
++        try {
++            val base = "http://127.0.0.1:${server.address.port}/"
++            val client = CTClient(CTConfig(baseUrl = base))
++            usedClients.add(client.rawHttpClient)
++            body = """<div id='post-list'>
++                <div class='post-item'><h5><a href='relative/'>Relative</a></h5><img src='/thumb.webp'></div>
++                <div class='post-item'><h5><a href='${base}mirror/'>Mirror</a></h5></div>
++                <div class='post-item'><h5><a href='https://cosplaytele.com.evil.invalid/fake/'>Fake</a></h5></div>
++                </div>"""
++            redirect = "/blog/"
++            val posts = client.getLatestPosts().getOrThrow().items
++            check(posts.map { it.url } == listOf("${base}blog/relative/", "${base}mirror/"))
++            check(posts.first().thumbnailUrl == "${base}thumb.webp")
++            check(client.async.getLatestPosts().get(5, TimeUnit.SECONDS).getOrThrow().size == 2)
++            redirect = null
++
++            body = """<h1 class='entry-title'>Album</h1><div class='title-bg' style="background-image:url('/cover.webp')"></div>
++                <article id='post-1'><div class='entry-content'><figure class='gallery-item'>
++                <a href='/full.webp'><img src='//127.0.0.1:${server.address.port}/thumb.webp'></a>
++                </figure><figure class='gallery-item'><img data-src='lazy.webp' src='data:image/gif,x'></figure>
++                </div></article>"""
++            val detail = client.getPostDetail("${base}album?preview=1&sig=a%2Fb").getOrThrow()
++            check(lastQuery == "preview=1&sig=a%2Fb")
++            check(detail.images.map { it.url } == listOf("${base}cover.webp", "${base}full.webp", "${base}album/lazy.webp"))
++            check(detail.images[1].thumbnailUrl == "${base}thumb.webp")
++            check(client.async.getPostDetail("album?preview=1").get(5, TimeUnit.SECONDS).isSuccess)
++            check(lastQuery == "preview=1")
++            body = "<h1 class='entry-title'>Plain</h1><div class='entry-content'><img src='/ordinary.webp'><img src='javascript:x.webp'></div>"
++            check(client.getPostDetail("plain").getOrThrow().images.single().url == "${base}ordinary.webp")
++
++            for (bad in listOf("", "<h1>Maintenance</h1>", "<title>Just a moment...</title><form>Verify</form>",
++                "<h1 class='entry-title'>Maintenance</h1><div class='entry-content'>Unavailable</div>")) {
++                body = bad
++                for (result in listOf(client.getLatestPosts(), client.searchPosts("x"), client.getPostDetail("x"),
++                    client.async.getLatestPosts().get(5, TimeUnit.SECONDS), client.async.getPostDetail("x").get(5, TimeUnit.SECONDS))) {
++                    check(result.getFailureOrNull()?.httpCode == 200)
++                    check(result.getFailureOrNull()?.errorCode == "INVALID_RESPONSE")
++                }
++            }
++            body = "<section class='no-results not-found'>Nothing Found</section>"
++            check(client.searchPosts("missing").getOrThrow().isEmpty)
++            for (bad in listOf("<html>blocked</html>", "{}", "[{\"link\":null}]", "[{\"link\":42}]", "[null]")) {
++                body = bad
++                for (result in listOf(client.getPopularPosts(), client.async.getPopularPosts().get(5, TimeUnit.SECONDS))) {
++                    check(result.getFailureOrNull()?.httpCode == 200)
++                    check(result.getFailureOrNull()?.rawBody == bad)
++                }
++            }
++            body = """[{"id":123,"date":"post-date","link":"${base}popular/","title":{"rendered":"Popular"},
++                "_embedded":{"wp:featuredmedia":[{"id":999,"date":"attachment-date","source_url":"${base}cover.webp"}]}}]"""
++            val popular = client.getPopularPosts().getOrThrow().items.single()
++            check(popular.id == 123L && popular.date == "post-date")
++            body = body.replace("\"id\":123,\"date\":\"post-date\",", "")
++            check(client.getPopularPosts().getOrThrow().items.single().let { it.id == null && it.date == null })
++            check(lastQuery?.contains("id%2Cdate") == true)
++            body = "[]"
++            check(client.getPopularPosts().getOrThrow().isEmpty)
++
++            // Build under A, publish B, then create the call. DNS must still come from A.
++            val dns = mutableListOf("127.0.0.1")
++            val snapshotClient = CTClient(CTConfig(baseUrl = "http://ct.invalid:${server.address.port}/", dnsIps = dns))
++            usedClients.add(snapshotClient.rawHttpClient)
++            val request = snapshotClient.buildRequest("")
++            dns[0] = "127.0.0.2"
++            snapshotClient.updateConfig(CTConfig(baseUrl = "http://other.invalid/", dnsIps = listOf("127.0.0.2")))
++            check(snapshotClient.executeCall(snapshotClient.newCall(request)).isSuccess)
++            val workers = (1..8).map { index -> Thread { repeat(30) {
++                snapshotClient.updateConfig(CTConfig(readTimeoutSeconds = index.toLong()))
++            } }.apply { start() } }
++            workers.forEach { it.join() }
++            check(snapshotClient.config.readTimeoutSeconds * 1000 == snapshotClient.rawHttpClient.readTimeoutMillis.toLong())
++
++            fun album(title: String, slug: String) = CTPostDetail(title = title, url = "${base}$slug/", slug = slug,
++                images = listOf(CTImage(0, "${base}$slug.webp")))
++            val dot = CTDownloader.downloadPost(album("..", "dots"), root)
++            check(dot.canonicalFile.parentFile == root.canonicalFile)
++            val first = CTDownloader.downloadPost(album("A:B", "one"), root, saveMetadata = false)
++            val second = CTDownloader.downloadPost(album("A?B", "two"), root, saveMetadata = false)
++            check(first != second)
++            check(File(first, "001.webp").readText() == "/one.webp")
++            check(File(second, "001.webp").readText() == "/two.webp")
++            val count = imageRequests.get()
++            check(CTDownloader.downloadPost(album("A:B", "one"), root, saveMetadata = false) == first)
++            check(imageRequests.get() == count)
++            File(first, ".ct-source").writeText("wrong source")
++            check(runCatching { CTDownloader.downloadPost(album("A:B", "one"), root) }.isFailure)
++            check(CTDownloader.sanitizeFilename("..") == "")
++            check(!CTDownloader.sanitizeFilename("a:b", "../").contains('/'))
++
++            // Existing recorded upstream HTML remains supported, without any live traffic.
++            for (name in listOf("test_home.html", "test_page2.html", "test_cat.html", "test_search.html")) {
++                check(CTParser.parsePostList(File("src/test/resources/fixtures/$name").readText()).size == 12)
++            }
++            check(CTParser.parsePostList(File("src/test/resources/fixtures/test_search_empty.html").readText()).isEmpty)
++            check(CTParser.parsePostDetail(File("src/test/resources/fixtures/test_detail.html").readText(),
++                "https://cosplaytele.com/bay-radiant-rabbit-2/").images.size == 81)
++            println("PASS: CT-01..CT-09 offline regressions and six recorded HTML fixtures")
++        } finally {
++            server.stop(0)
++            usedClients.forEach { client ->
++                client.dispatcher.cancelAll()
++                client.dispatcher.executorService.shutdownNow()
++                client.connectionPool.evictAll()
++            }
++            root.deleteRecursively()
++        }
++    }
++}
+diff --git a/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt b/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..39e95131eed03caad2176a04bb3741614fa80c86
+--- /dev/null
++++ b/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt
+@@ -0,0 +1,10 @@
++package com.ctapi
++
++import org.junit.jupiter.api.Test
++
++class CTOfflineRegressionTest {
++    @Test
++    fun auditRegressions() {
++        CTOfflineRegression.main(emptyArray())
++    }
++}
+diff --git a/src/test/run-offline-regression.ps1 b/src/test/run-offline-regression.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5e191757874711e95a310e527695b8f676cb8ef
+--- /dev/null
++++ b/src/test/run-offline-regression.ps1
+@@ -0,0 +1,40 @@
++# Run from the repository root. Reads cached dependencies; never invokes Gradle or the network.
++param([string]$OutputDirectory = (Join-Path 'build' ("ct-offline-" + [guid]::NewGuid().ToString('N'))))
++$ErrorActionPreference = 'Stop'
++$totalWatch = [Diagnostics.Stopwatch]::StartNew()
++$ctCache = Join-Path $env:USERPROFILE '.gradle/caches/modules-2/files-2.1'
++function Find-CtJar($module, $version) {
++    $jar = Get-ChildItem (Join-Path $ctCache "$module/$version") -Filter *.jar -Recurse | Select-Object -First 1
++    if (!$jar) { throw "Missing cached dependency: $module/$version" }
++    return $jar.FullName
++}
++$ctRuntime = @(
++    (Find-CtJar 'org.jetbrains.kotlin/kotlin-stdlib' '2.2.21'),
++    (Find-CtJar 'org.jetbrains/annotations' '13.0'),
++    (Find-CtJar 'com.squareup.okhttp3/okhttp-jvm' '5.3.2'),
++    (Find-CtJar 'com.squareup.okhttp3/logging-interceptor' '5.3.2'),
++    (Find-CtJar 'com.squareup.okio/okio-jvm' '3.16.4'),
++    (Find-CtJar 'com.google.code.gson/gson' '2.10.1'),
++    (Find-CtJar 'org.jsoup/jsoup' '1.18.1')
++)
++$ctCompiler = @(
++    (Find-CtJar 'org.jetbrains.kotlin/kotlin-compiler-embeddable' '2.2.21'),
++    (Find-CtJar 'org.jetbrains.kotlin/kotlin-script-runtime' '2.2.21'),
++    (Find-CtJar 'org.jetbrains.kotlin/kotlin-reflect' '2.2.21'),
++    (Find-CtJar 'org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm' '1.8.0')
++) + $ctRuntime
++$ctSources = @(Get-ChildItem src/main/kotlin -Filter *.kt -Recurse | ForEach-Object FullName) +
++    @((Resolve-Path src/test/kotlin/com/ctapi/CTOfflineRegression.kt).Path)
++New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
++Write-Host "COMPILE start; output=$OutputDirectory"
++$stageWatch = [Diagnostics.Stopwatch]::StartNew()
++& java -cp ($ctCompiler -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -jvm-target 17 -classpath ($ctRuntime -join ';') -d $OutputDirectory @ctSources
++$compileExit = $LASTEXITCODE
++Write-Host "COMPILE exit=$compileExit elapsed=$($stageWatch.Elapsed.TotalSeconds.ToString('F3'))s"
++if ($compileExit -ne 0) { throw "Kotlin compilation failed: $compileExit" }
++Write-Host 'RUNNER start'
++$stageWatch.Restart()
++& java --add-modules jdk.httpserver -cp ((@($OutputDirectory) + $ctRuntime) -join ';') com.ctapi.CTOfflineRegression
++$runnerExit = $LASTEXITCODE
++Write-Host "RUNNER exit=$runnerExit elapsed=$($stageWatch.Elapsed.TotalSeconds.ToString('F3'))s; TOTAL=$($totalWatch.Elapsed.TotalSeconds.ToString('F3'))s"
++if ($runnerExit -ne 0) { throw "Regression runner failed: $runnerExit" }
+diff --git a/tests/OfflineKotlinLauncher.java b/tests/OfflineKotlinLauncher.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..01d581ef81b86fcf12f3a31d3d579c09b7b376f9
+--- /dev/null
++++ b/tests/OfflineKotlinLauncher.java
+@@ -0,0 +1,35 @@
++import java.io.PrintWriter;
++import java.nio.file.Path;
++import org.junit.platform.engine.discovery.DiscoverySelectors;
++import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
++import org.junit.platform.launcher.core.LauncherFactory;
++import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
++
++public final class OfflineKotlinLauncher {
++    @SuppressWarnings("removal")
++    public static void main(String[] args) {
++        System.setSecurityManager(new SecurityManager() {
++            @Override public void checkPermission(java.security.Permission permission) {}
++            @Override public void checkConnect(String host, int port) {
++                if (!host.equals("127.0.0.1") && !host.equals("localhost") &&
++                    !host.equals("::1") && !host.equals("0:0:0:0:0:0:0:1")) {
++                    throw new SecurityException("Offline tests forbid external connections: " + host + ":" + port);
++                }
++            }
++        });
++        var request = LauncherDiscoveryRequestBuilder.request()
++            .selectors(DiscoverySelectors.selectClasspathRoots(java.util.Set.of(Path.of(args[0]))))
++            .configurationParameter("junit.jupiter.execution.timeout.default", "30 s")
++            .configurationParameter("junit.jupiter.execution.timeout.thread.mode.default", "separate_thread")
++            .build();
++        var listener = new SummaryGeneratingListener();
++        var launcher = LauncherFactory.create();
++        launcher.registerTestExecutionListeners(listener);
++        launcher.execute(request);
++        var result = listener.getSummary();
++        var output = new PrintWriter(System.out, true);
++        result.printTo(output);
++        result.printFailuresTo(output);
++        System.exit(result.getTotalFailureCount() == 0 && result.getTestsFoundCount() > 0 ? 0 : 1);
++    }
++}
+diff --git a/tests/README.md b/tests/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f54b4085c9d9bb3a5c978bf3704775f38a65ddbb
+--- /dev/null
++++ b/tests/README.md
+@@ -0,0 +1,13 @@
++# 离线 JUnit
++
++在仓库根目录运行：
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-offline-kotlin.ps1
++```
++
++需要 JDK 17（默认 JAVA_HOME，可传 -JdkHome）。仅使用本机 Gradle/Maven 缓存及 `%LOCALAPPDATA%/Temp/opencode` 中的真实依赖，不下载、不调用 Gradle。额外缓存可传 -CacheRoots。
++
++脚本重新编译全部生产 Java/Kotlin 和全部 src/test Java/Kotlin，并通过真实 JUnit 5.10.2 执行全部测试；资源目录加入 classpath，包含六份 HTML fixture。launcher 仅允许 loopback 网络连接。每次使用新的 build/offline-junit/<GUID> 目录保存类文件、依赖路径、编译及 JUnit 日志。缺失依赖、编译失败、测试失败或发现零项测试均非零退出。
++
++实际结果：28 项全部成功，0 失败、0 跳过、0 中止，退出码 0。日志：build/offline-junit/cc44cfc621234b328d567eae5d80e87f/junit.log。CTOfflineRegressionTest 同时执行 CT-01 至 CT-09 断言及 HTML fixture 回归。
+diff --git a/tests/run-offline-kotlin.ps1 b/tests/run-offline-kotlin.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..c762b9fd63b7a0c27ca799798c053618e7479038
+--- /dev/null
++++ b/tests/run-offline-kotlin.ps1
+@@ -0,0 +1,62 @@
++param(
++    [string[]] $CacheRoots = @("$env:USERPROFILE/.gradle/caches/modules-2/files-2.1", "$env:USERPROFILE/.m2/repository", "$env:LOCALAPPDATA/Temp/opencode"),
++    [string] $JdkHome = $env:JAVA_HOME,
++    [string] $OutputDirectory = ''
++)
++$ErrorActionPreference = 'Stop'
++try {
++    $root = Split-Path $PSScriptRoot -Parent
++    if (!$OutputDirectory) { $OutputDirectory = Join-Path $root ("build/offline-junit/" + [guid]::NewGuid().ToString('N')) }
++    if (Test-Path $OutputDirectory) { throw "Output directory must be new: $OutputDirectory" }
++    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
++    $out = (Resolve-Path $OutputDirectory).Path
++    $java = Join-Path $JdkHome 'bin/java.exe'
++    $javac = Join-Path $JdkHome 'bin/javac.exe'
++    $ErrorActionPreference = 'Continue'
++    $version = (& $java -version 2>&1 | Out-String)
++    $ErrorActionPreference = 'Stop'
++    if ($version -notmatch 'version "17[.]') { throw 'Set -JdkHome to JDK 17 (required for the network guard).' }
++    $jars = @($CacheRoots | ForEach-Object { if (Test-Path $_) { Get-ChildItem $_ -Recurse -Filter *.jar -File } })
++    function Jar($name, $version) {
++        $jar = $jars | Where-Object Name -eq "$name-$version.jar" | Select-Object -First 1
++        if (!$jar) { throw "Missing cached $name-$version.jar; add its cache to -CacheRoots. No downloads are performed." }
++        $jar.FullName
++    }
++    function Run($exe, [string[]] $arguments, $log) {
++        $ErrorActionPreference = 'Continue'
++        & $exe @arguments 2>&1 | Tee-Object -FilePath (Join-Path $out $log) | ForEach-Object { Write-Host $_ }
++        $ErrorActionPreference = 'Stop'
++        if ($LASTEXITCODE -ne 0) { throw "$exe failed with exit $LASTEXITCODE; see $out/$log" }
++    }
++    $compiler = @((Jar 'kotlin-compiler-embeddable' '2.2.21'), (Jar 'kotlin-stdlib' '2.2.21'), (Jar 'kotlin-script-runtime' '2.2.21'), (Jar 'kotlin-reflect' '2.2.21'), (Jar 'kotlinx-coroutines-core-jvm' '1.8.0'), (Jar 'annotations' '23.0.0'))
++    $deps = @(
++        (Jar 'kotlin-stdlib' '2.2.21'), (Jar 'annotations' '23.0.0'),
++        (Jar 'okhttp-jvm' '5.3.2'), (Jar 'logging-interceptor' '5.3.2'), (Jar 'okio-jvm' '3.16.4'),
++        (Jar 'gson' '2.10.1'), (Jar 'jsoup' '1.18.1'), (Jar 'mockwebserver3' '5.3.2'),
++        (Jar 'junit-jupiter-api' '5.10.2'), (Jar 'junit-jupiter-engine' '5.10.2'), (Jar 'junit-jupiter-params' '5.10.2'),
++        (Jar 'junit-platform-commons' '1.10.2'), (Jar 'junit-platform-engine' '1.10.2'), (Jar 'junit-platform-launcher' '1.10.2'),
++        (Jar 'opentest4j' '1.3.0'), (Jar 'apiguardian-api' '1.1.2')
++    )
++    $deps | Set-Content (Join-Path $out 'dependencies.txt')
++    $main = Join-Path $out 'main'; $test = Join-Path $out 'test'
++    New-Item -ItemType Directory -Path $main,$test | Out-Null
++    $cp = $deps -join ';'
++    $javaMain = @(Get-ChildItem "$root/src/main/java" -Recurse -Filter *.java -ErrorAction SilentlyContinue | ForEach-Object FullName)
++    if ($javaMain.Count) { Run $javac (@('--release','17','-encoding','UTF-8','-cp',$cp,'-d',$main) + $javaMain) 'compile-java-main.log' }
++    $kotlinc = @('-cp',($compiler -join ';'),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xjvm-default=all')
++    $sources = @(Get-ChildItem "$root/src/main/kotlin" -Recurse -Filter *.kt | ForEach-Object FullName)
++    Run $java ($kotlinc + @('-classpath',"$main;$cp",'-d',$main) + $sources) 'compile-kotlin-main.log'
++    $sources = @(Get-ChildItem "$root/src/test/kotlin" -Recurse -Filter *.kt | ForEach-Object FullName)
++    Run $java ($kotlinc + @("-Xfriend-paths=$main",'-classpath',"$main;$cp",'-d',$test) + $sources) 'compile-kotlin-test.log'
++    $sources = @(Get-ChildItem "$root/src/test/java" -Recurse -Filter *.java | ForEach-Object FullName)
++    Run $javac (@('--release','17','-encoding','UTF-8','-cp',"$test;$main;$cp",'-d',$test) + $sources + @("$PSScriptRoot/OfflineKotlinLauncher.java")) 'compile-java-test.log'
++    Push-Location $root
++    try { Run $java @('--add-modules','jdk.httpserver','-Djava.security.manager=allow','-Djava.awt.headless=true','-cp',"$test;$main;$root/src/test/resources;$cp",'OfflineKotlinLauncher',$test) 'junit.log' }
++    finally { Pop-Location }
++    Write-Host "Offline JUnit passed. Output: $out"
++    exit 0
++} catch {
++    if ($out) { $_ | Out-String | Set-Content (Join-Path $out 'failure.log') }
++    Write-Error $_ -ErrorAction Continue
++    exit 1
++}

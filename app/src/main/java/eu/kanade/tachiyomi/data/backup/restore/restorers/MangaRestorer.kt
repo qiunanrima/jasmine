@@ -219,6 +219,7 @@ class MangaRestorer(
                     url = null,
                     name = null,
                     scanlator = null,
+                    clearScanlator = false,
                     read = chapter.read,
                     bookmark = chapter.bookmark,
                     lastPageRead = chapter.lastPageRead,

@@ -88,7 +88,9 @@ class LibraryFavoritesSync(
                                     }
                                 }
                             } catch (e: Exception) {
-                                logcat(LogPriority.WARN, e) { "Failed to sync remote favorite to library: ${sManga.title}" }
+                                logcat(LogPriority.WARN, e) {
+                                    "Failed to sync remote favorite to library: ${sManga.title}"
+                                }
                             }
                         }
                         hasNext = result.hasNextPage

@@ -78,8 +78,11 @@ fun ReaderCommentSidebar(
         comments.clear()
         currentPage = 1
         hasNextPage = false
-        if (enabled) loadComments(1)
-        else onHasContentChanged(false)
+        if (enabled) {
+            loadComments(1)
+        } else {
+            onHasContentChanged(false)
+        }
     }
 
     LaunchedEffect(enabled, comments.size, isLoading) {

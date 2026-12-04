@@ -1,0 +1,2435 @@
+diff --git a/index.py b/index.py
+index 956519a2445e1c7012d467f5af6d998c8ac6ac09..89e9b0cef23a97795ac87fcf1d0030b3b872e635 100644
+--- a/index.py
++++ b/index.py
+@@ -18,15 +18,17 @@ import io
+ import sys
+ import math
+ import struct
++import hashlib
+ import requests
+ import logging
+ from flask import Flask, request, jsonify, Response, render_template_string
+-from urllib.parse import urlencode, quote, unquote
++from urllib.parse import urlencode, quote, urlsplit, urljoin
+ from typing import List, Dict, Optional, Tuple
+ from bs4 import BeautifulSoup
+ from PIL import Image
+ from cachetools import cached, TTLCache
+ from concurrent.futures import ThreadPoolExecutor, as_completed
++from threading import RLock
+ 
+ # ==============================================================================
+ # 缓存配置
+@@ -35,36 +37,15 @@ list_cache = TTLCache(maxsize=100, ttl=300 )
+ gallery_cache = TTLCache(maxsize=500, ttl=3600)
+ image_proxy_cache = TTLCache(maxsize=1000, ttl=86400)
+ pagination_cache = TTLCache(maxsize=200, ttl=600)
++pagination_lock = RLock()
+ tag_translation_cache = TTLCache(maxsize=32, ttl=86400)
+ 
+ import sys
+ sys.stdout.reconfigure(encoding="utf-8")
+ 
+ def decode_search_value(value: str) -> str:
+-    """
+-    判断并解码搜索值
+-    如果值是URL编码，则解码为中文，否则直接返回
+-    """
+-    # URL编码的特征：包含%后跟两个十六进制字符
+-    url_encoded_pattern = r"%[0-9A-Fa-f]{2}"
+-
+-    # 如果包含URL编码特征，尝试解码
+-    if re.search(url_encoded_pattern, value):
+-        try:
+-            decoded = unquote(value)
+-            # 解码后如果还包含URL编码特征，说明可能有多重编码，继续解码
+-            while re.search(url_encoded_pattern, decoded):
+-                temp = unquote(decoded)
+-                if temp == decoded:  # 如果没有变化，停止解码
+-                    break
+-                decoded = temp
+-            return decoded
+-        except Exception:
+-            # 如果解码失败，返回原值
+-            return value
+-    else:
+-        # 没有URL编码特征，直接返回
+-        return value
++    """Flask has already decoded query transport encoding; preserve literal text."""
++    return value
+ 
+ 
+ TAG_TRANSLATION_BASE_URL = "https://raw.githubusercontent.com/EhTagTranslation/Database/master/database"
+@@ -189,10 +170,13 @@ class EhParser:
+                 gallery['gid'] = int(match.group(1)); gallery['token'] = match.group(2); gallery['url'] = url
+                 title_div = link_tag.find('div', class_='glink')
+                 gallery['title'] = title_div.text.strip() if title_div else 'N/A'
+-                thumb_cell = row.find('td', class_='gl2c')
++                thumb_cell = row.find('div', class_='glthumb') or row.find('td', class_='gl2c') or row.find('td', class_='gl1e') or row.find('td', class_='gl2m')
+                 if thumb_cell:
+                     img_tag = thumb_cell.find('img')
+-                    if img_tag: gallery['thumbnail'] = img_tag.get('data-src') or img_tag.get('src')
++                    if img_tag:
++                        u = (img_tag.get('data-src') or img_tag.get('src') or '').strip()
++                        if u and not u.startswith('data:'):
++                            gallery['thumbnail'] = u
+                     posted_div = thumb_cell.find('div', id=lambda x: x and x.startswith('posted_'))
+                     if posted_div: gallery['posted'] = posted_div.text.strip()
+                 category_cell = row.find('td', class_='glcat')
+@@ -316,6 +300,12 @@ class EhParser:
+         image_links = container.find_all('a')
+         for index, a_tag in enumerate(image_links):
+             try:
++                img_tag = a_tag.find('img')
++                if img_tag:
++                    thumbnail = img_tag.get('data-src') or img_tag.get('src')
++                    if thumbnail and not thumbnail.startswith('data:'):
++                        previews.append({'index': index, 'page_url': a_tag['href'], 'thumbnail_url': thumbnail})
++                        continue
+                 div_tag = a_tag.find('div')
+                 if not div_tag or 'style' not in div_tag.attrs: continue
+                 style = div_tag['style']
+@@ -455,8 +445,11 @@ class ImageProcessor:
+ # ==============================================================================
+ # 核心业务逻辑 (独立的、可缓存的函数)
+ # ==============================================================================
+-@cached(cache=list_cache)
+-def get_gallery_list_data(url: str, headers: tuple):
++def get_gallery_list_data(url: str, headers: tuple, refresh: bool = False, cache_scope=None):
++    cache_key = (url, headers, cache_scope)
++    cached_result = list_cache.get(cache_key) if not refresh else None
++    if cached_result is not None:
++        return cached_result
+     logging.info(f"缓存未命中或已过期，正在抓取列表页: {url}")
+     html = fetch_page_for_request(url, dict(headers))
+     if not html:
+@@ -464,6 +457,7 @@ def get_gallery_list_data(url: str, headers: tuple):
+         return None
+     
+     parsed_data = EhParser.parse_gallery_list(html)
++    list_cache[cache_key] = parsed_data
+     # EhParser 内部已经增加了日志，这里返回即可
+     return parsed_data
+ 
+@@ -484,24 +478,62 @@ def get_gallery_detail_data(gid: int, token: str, headers: tuple, url_builder: '
+         
+     return parsed_data
+ 
+-@cached(cache=gallery_cache)
+-def get_gallery_images_data(gid: int, token: str, page: int, headers: tuple, url_builder: 'EhUrlBuilder', start_index: int = 0, limit: Optional[int] = None):
++def build_image_proxy_url(image_url: str, api_url: str = '', **params) -> str:
++    return f"{api_url.rstrip('/')}/image/proxy?{urlencode({'url': image_url, **params})}"
++
++
++def read_gallery_preview(gid: int, token: str, page: int, headers: tuple, url_builder: 'EhUrlBuilder'):
+     url = f"{url_builder.build_gallery_url(gid=gid, token=token)}?p={page}"
+-    logging.info(f"缓存未命中或已过期，正在抓取图片列表并解析指定范围大图: {url}")
+     preview_html = fetch_page_for_request(url, dict(headers))
+     if not preview_html:
+         return None
+-        
+     preview_list = EhParser.parse_preview_images(preview_html)
+-    if not preview_list:
+-        logging.warning(f"画廊图片预览页 {url} 解析结果为空列表。")
+-        return []
++    soup = BeautifulSoup(preview_html, 'html.parser')
++    links = soup.select('#gdt a[href]')
++    # A parser failure must not silently remove a gallery page.
++    if not preview_list or len(preview_list) != len(links):
++        return None
++    numbers = []
++    for item in preview_list:
++        item['page_url'] = urljoin(url, item['page_url'])
++        item['thumbnail_url'] = urljoin(url, item['thumbnail_url'])
++        match = re.search(rf'/{gid}-(\d+)/?$', urlsplit(item['page_url']).path)
++        if not match:
++            return None
++        numbers.append(int(match.group(1)))
++    if numbers != list(range(numbers[0], numbers[0] + len(numbers))):
++        return None
++    total = EhParser.parse_gallery_detail(preview_html).get('pages')
++    summary = soup.select_one('.gpc')
++    if summary:
++        match = re.search(r'Showing\s+([\d,]+)\s*-\s*([\d,]+)\s+of\s+([\d,]+)', summary.get_text(' ', strip=True), re.IGNORECASE)
++        if match:
++            first, last, summary_total = (int(value.replace(',', '')) for value in match.groups())
++            if numbers != list(range(first, last + 1)) or (total is not None and total != summary_total):
++                return None
++            total = summary_total
++    return preview_list, total, numbers[0]
++
++
++def get_gallery_images_data(gid: int, token: str, page: int, headers: tuple, url_builder: 'EhUrlBuilder', start_index: int = 0, limit: Optional[int] = None, _previews=None):
++    if _previews is None:
++        preview_data = read_gallery_preview(gid, token, page, headers, url_builder)
++        if preview_data is None:
++            return None
++        preview_list = preview_data[0]
++    else:
++        preview_list = _previews
+ 
+     if limit is not None:
+         preview_list = preview_list[start_index:start_index + limit]
+     elif start_index > 0:
+         preview_list = preview_list[start_index:]
+ 
++    cache_key = ('images', gid, token, page, headers, url_builder.build_gallery_url(gid=gid, token=token),
++                 tuple(tuple(item.items()) for item in preview_list))
++    if cache_key in gallery_cache:
++        return gallery_cache[cache_key]
++
+     final_images = [None] * len(preview_list)
+     def fetch_and_parse_image_url(position, preview_item):
+         page_html = fetch_page_for_request(preview_item['page_url'], dict(headers))
+@@ -519,29 +551,50 @@ def get_gallery_images_data(gid: int, token: str, page: int, headers: tuple, url
+             try:
+                 index, image_url = future.result()
+                 if image_url:
+-                    crop_info = f"&crop_x={original_item['crop_x']}&crop_y={original_item['crop_y']}&crop_w={original_item['crop_w']}&crop_h={original_item['crop_h']}"
+-                    thumbnail_proxy_url = f"/image/proxy?url={original_item['thumbnail_url']}{crop_info}&w={THUMBNAIL_PROXY_WIDTH}&q={THUMBNAIL_PROXY_QUALITY}"
+-                    final_images[index] = {'index': index, 'thumbnail_jpg': thumbnail_proxy_url, 'image_jpg': f"/image/proxy?url={image_url}"}
++                    crop = {key: original_item[key] for key in ('crop_x', 'crop_y', 'crop_w', 'crop_h') if key in original_item}
++                    thumbnail_proxy_url = build_image_proxy_url(original_item['thumbnail_url'], **crop, w=THUMBNAIL_PROXY_WIDTH, q=THUMBNAIL_PROXY_QUALITY)
++                    final_images[index] = {'index': index, 'thumbnail_jpg': thumbnail_proxy_url, 'image_jpg': build_image_proxy_url(image_url)}
+             except Exception as exc: logging.error(f"并发任务生成异常: {exc}")
+-    return [img for img in final_images if img is not None]
++    if any(image is None for image in final_images):
++        return None
++    # Only complete successes are cached, so retrying a failed page tries again.
++    gallery_cache[cache_key] = final_images
++    return final_images
+ 
+ 
+-def get_virtual_chapter_images_data(gid: int, token: str, chapter: int, headers: tuple, url_builder: 'EhUrlBuilder'):
++def get_virtual_chapter_images_data(gid: int, token: str, chapter: int, headers: tuple, url_builder: 'EhUrlBuilder', total_pages: Optional[int] = None):
+     chapter = max(1, chapter)
+     start = (chapter - 1) * VIRTUAL_CHAPTER_SIZE
+-    remaining = VIRTUAL_CHAPTER_SIZE
+-    eh_page = start // EH_PREVIEW_PAGE_SIZE
+-    offset = start % EH_PREVIEW_PAGE_SIZE
++    first_page = read_gallery_preview(gid, token, 0, headers, url_builder)
++    if first_page is None or first_page[2] != 1:
++        return None
++    if total_pages is not None and first_page[1] is not None and total_pages != first_page[1]:
++        return None
++    total_pages = total_pages if total_pages is not None else first_page[1]
++    if not isinstance(total_pages, int) or total_pages < 1:
++        return None
++    preview_page_size = len(first_page[0])
++    if preview_page_size > total_pages:
++        return None
++    if start >= total_pages:
++        return []
++    remaining = min(VIRTUAL_CHAPTER_SIZE, total_pages - start)
++    eh_page = start // preview_page_size
++    offset = start % preview_page_size
+     images = []
+ 
+     while remaining > 0:
+-        page_limit = min(remaining, EH_PREVIEW_PAGE_SIZE - offset)
+-        page_images = get_gallery_images_data(gid, token, eh_page, headers, url_builder, offset, page_limit)
+-        if page_images is None:
++        preview_data = first_page if eh_page == 0 else read_gallery_preview(gid, token, eh_page, headers, url_builder)
++        expected_size = min(preview_page_size, total_pages - eh_page * preview_page_size)
++        if (preview_data is None or preview_data[2] != eh_page * preview_page_size + 1
++                or len(preview_data[0]) != expected_size
++                or (preview_data[1] is not None and preview_data[1] != total_pages)):
++            return None
++        page_limit = min(remaining, preview_page_size - offset)
++        page_images = get_gallery_images_data(gid, token, eh_page, headers, url_builder, offset, page_limit, _previews=preview_data[0])
++        if page_images is None or len(page_images) != page_limit:
+             return None
+         images.extend(page_images)
+-        if len(page_images) < page_limit:
+-            break
+         remaining -= len(page_images)
+         eh_page += 1
+         offset = 0
+@@ -549,15 +602,73 @@ def get_virtual_chapter_images_data(gid: int, token: str, chapter: int, headers:
+     return images
+ 
+ 
++IMAGE_PROXY_OFFICIAL_HOSTS = frozenset(('e-hentai.org', 'exhentai.org'))
++IMAGE_PROXY_CDN_DOMAINS = ('ehgt.org', 'hath.network')
++IMAGE_PROXY_MAX_REDIRECTS = 5
++
++
++def validate_image_proxy_url(url: str):
++    """Only official sites and known image networks may be fetched by the proxy."""
++    try:
++        parsed = urlsplit(url)
++        host = parsed.hostname or ''
++        port = parsed.port
++        if (parsed.scheme not in ('http', 'https') or parsed.username is not None
++                or parsed.password is not None or any(c.isspace() or ord(c) < 32 for c in url)):
++            raise ValueError('Invalid image proxy URL')
++        official = host in IMAGE_PROXY_OFFICIAL_HOSTS
++        cdn = any(host == domain or host.endswith('.' + domain) for domain in IMAGE_PROXY_CDN_DOMAINS)
++        if not (official or cdn):
++            raise ValueError('Image proxy host is not allowed')
++        if official and port not in (None, 80 if parsed.scheme == 'http' else 443):
++            raise ValueError('Image proxy official port is not allowed')
++        return parsed
++    except (ValueError, TypeError) as error:
++        raise ValueError('Invalid or disallowed image proxy URL') from error
++
++
++def fetch_image_proxy_bytes(url: str, headers: dict) -> bytes:
++    """Validate every hop and never inherit cookies, auth, netrc or proxy settings."""
++    initial = validate_image_proxy_url(url)
++    initial_origin = (initial.scheme, initial.hostname, initial.port or (443 if initial.scheme == 'https' else 80))
++    cookie_allowed = initial.scheme == 'https' and initial.hostname in IMAGE_PROXY_OFFICIAL_HOSTS
++    safe_headers = {key: value for key, value in headers.items()
++                    if key.lower() in ('user-agent', 'accept', 'accept-language', 'referer')}
++    cookie = next((value for key, value in headers.items() if key.lower() == 'cookie'), None)
++    for hop in range(IMAGE_PROXY_MAX_REDIRECTS + 1):
++        parsed = validate_image_proxy_url(url)
++        origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
++        cookie_allowed = cookie_allowed and origin == initial_origin
++        hop_headers = dict(safe_headers)
++        if cookie_allowed and cookie:
++            hop_headers['Cookie'] = cookie
++        # A new session per hop prevents Set-Cookie (including domainless cookies)
++        # and session defaults from restoring credentials on subsequent targets.
++        with requests.Session() as session:
++            session.trust_env = False
++            session.headers.clear()
++            session.cookies.clear()
++            session.auth = None
++            with session.get(url, headers=hop_headers, timeout=REQUEST_TIMEOUT, allow_redirects=False) as response:
++                if response.status_code in (301, 302, 303, 307, 308):
++                    location = response.headers.get('Location')
++                    if not location or hop == IMAGE_PROXY_MAX_REDIRECTS:
++                        raise requests.TooManyRedirects('Invalid or excessive image redirects')
++                    url = urljoin(url, location)
++                    continue
++                response.raise_for_status()
++                return response.content
++    raise requests.TooManyRedirects('Excessive image redirects')
++
++
+ @cached(cache=image_proxy_cache)
+ def get_processed_image_data(url: str, headers: tuple, max_width: int, quality: int, crop_params: Optional[tuple] = None, output_format: str = "jpeg"):
+     logging.info(f"图片缓存未命中或已过期，正在处理图片: {url}")
+     try:
+-        response = requests.get(url, headers=dict(headers), timeout=REQUEST_TIMEOUT)
+-        response.raise_for_status()
++        image_bytes = fetch_image_proxy_bytes(url, dict(headers))
+         crop_dict = None
+         if crop_params: crop_dict = {'x': crop_params[0], 'y': crop_params[1], 'w': crop_params[2], 'h': crop_params[3]}
+-        result = ImageProcessor.process_and_compress(image_bytes=response.content, max_width=max_width, quality=quality, crop_params=crop_dict, output_format=output_format)
++        result = ImageProcessor.process_and_compress(image_bytes=image_bytes, max_width=max_width, quality=quality, crop_params=crop_dict, output_format=output_format)
+         return result
+     except requests.RequestException as e: logging.error(f"下载原始图片失败: {e}"); return None
+     except Exception as e: logging.error(f"处理图片时发生未知错误: {e}"); return None
+@@ -843,7 +954,7 @@ def home():
+         result = get_gallery_list_data(url, tuple(headers.items()))
+         if not result: return jsonify({'error': '无法获取页面内容'}), 500
+         for gallery in result.get('galleries', []):
+-            if 'thumbnail' in gallery and gallery['thumbnail']: gallery['thumbnail_proxy'] = f"/image/proxy?url={gallery['thumbnail']}&w={THUMBNAIL_PROXY_WIDTH}&q={THUMBNAIL_PROXY_QUALITY}"
++            if 'thumbnail' in gallery and gallery['thumbnail']: gallery['thumbnail_proxy'] = build_image_proxy_url(gallery['thumbnail'], w=THUMBNAIL_PROXY_WIDTH, q=THUMBNAIL_PROXY_QUALITY)
+         return jsonify({'success': True, **result})
+     except Exception as e: logging.error(f"路由 / 出错: {e}"); return jsonify({'error': f'服务器错误: {str(e)}'}), 500
+ 
+@@ -854,44 +965,68 @@ def search():
+         search_keyword = request.args.get('q', '')
+         page = int(request.args.get('page', 1) or 1)
+ 
+-        keyword = decode_search_value(search_keyword) if search_keyword else None
++        keyword = search_keyword if search_keyword else None
+         clean_keyword = keyword.strip() if keyword and keyword.strip() else None
+-        print(f"原始值: {search_keyword}, 解码后: {clean_keyword}")
+-        
+-        cache_key = f"search_{clean_keyword or 'all'}"
++        header_tuple = tuple(headers.items())
++        identity = hashlib.sha256(repr(sorted((key.lower(), value) for key, value in header_tuple)).encode('utf-8')).hexdigest()
++        cache_key = (identity, url_builder.build_search_url(keyword=clean_keyword))
++        with pagination_lock:
++            if page == 1 or cache_key not in pagination_cache:
++                pagination_cache[cache_key] = {'cursors': {}, 'cache_scope': object()}
++            generation = pagination_cache[cache_key]
++            cursors = dict(generation['cursors'])
++
++        def save_cursor(number, cursor):
++            if cursors.get(number) != cursor or not cursor:
++                for old_page in list(cursors):
++                    if old_page >= number:
++                        del cursors[old_page]
++            if cursor:
++                cursors[number] = cursor
++            with pagination_lock:
++                # A refresh/eviction makes earlier in-flight responses obsolete.
++                if pagination_cache.get(cache_key) is generation:
++                    saved = generation['cursors']
++                    if saved.get(number) != cursor or not cursor:
++                        for old_page in list(saved):
++                            if old_page >= number:
++                                del saved[old_page]
++                    if cursor:
++                        saved[number] = cursor
++
+         next_id = None
+         
+         if page > 1:
+-            next_id = pagination_cache.get(f"{cache_key}_{page - 1}")
++            next_id = cursors.get(page - 1)
+             if not next_id:
+                 for p in range(1, page):
+-                    prev_next_id = pagination_cache.get(f"{cache_key}_{p - 1}") if p > 1 else None
++                    if cursors.get(p):
++                        continue
++                    prev_next_id = cursors.get(p - 1) if p > 1 else None
+                     temp_url = url_builder.build_search_url(keyword=clean_keyword, next_id=prev_next_id)
+-                    temp_result = get_gallery_list_data(temp_url, tuple(headers.items()))
++                    temp_result = get_gallery_list_data(temp_url, header_tuple, cache_scope=generation['cache_scope'])
+                     if not temp_result:
+                         return jsonify({'error': f'无法获取第 {p} 页数据'}), 500
+                     
+                     temp_next_id = temp_result.get('pagination', {}).get('next_id')
+-                    if temp_next_id:
+-                        pagination_cache[f"{cache_key}_{p}"] = temp_next_id
+-                    else:
++                    save_cursor(p, temp_next_id)
++                    if not temp_next_id:
+                         return jsonify({'error': f'第 {p} 页后没有更多数据'}), 404
+                 
+-                next_id = pagination_cache.get(f"{cache_key}_{page - 1}")
++                next_id = cursors.get(page - 1)
+         
+         url = url_builder.build_search_url(keyword=clean_keyword, next_id=next_id)
+-        result = get_gallery_list_data(url, tuple(headers.items()))
++        result = get_gallery_list_data(url, header_tuple, refresh=page == 1, cache_scope=generation['cache_scope'])
+         if not result: return jsonify({'error': '无法获取搜索结果'}), 500
+         
+         current_next_id = result.get('pagination', {}).get('next_id')
+-        if current_next_id:
+-            pagination_cache[f"{cache_key}_{page}"] = current_next_id
++        save_cursor(page, current_next_id)
+         
+         results = []
+         api_url = request.host_url.rstrip("/")
+         for gallery in result.get('galleries', []):
+             if 'thumbnail' in gallery and gallery['thumbnail']: 
+-                gallery['thumbnail_proxy'] = f"{api_url}/image/proxy?url={gallery['thumbnail']}&w={THUMBNAIL_PROXY_WIDTH}&q={THUMBNAIL_PROXY_QUALITY}"
++                gallery['thumbnail_proxy'] = build_image_proxy_url(gallery['thumbnail'], api_url, w=THUMBNAIL_PROXY_WIDTH, q=THUMBNAIL_PROXY_QUALITY)
+             
+             results.append({
+                 'comic_id': f"{gallery.get('gid')}_{gallery.get('token')}",
+@@ -921,7 +1056,7 @@ def gallery_detail(id: str):
+         detail = get_gallery_detail_data(gid, token, tuple(headers.items()), url_builder)
+         if not detail: return jsonify({'error': '无法获取画廊详情'}), 500
+         detail.update({'gid': gid, 'token': token})
+-        if 'thumbnail' in detail and detail['thumbnail']: detail['thumbnail_proxy'] = f"{api_url}/image/proxy?url={detail['thumbnail']}&w={THUMBNAIL_PROXY_WIDTH}&q={THUMBNAIL_PROXY_QUALITY}"
++        if 'thumbnail' in detail and detail['thumbnail']: detail['thumbnail_proxy'] = build_image_proxy_url(detail['thumbnail'], api_url, w=THUMBNAIL_PROXY_WIDTH, q=THUMBNAIL_PROXY_QUALITY)
+ 
+         print(detail)
+         
+@@ -957,12 +1092,14 @@ def gallery_images(id: str, chapter: str = "1"):
+             return jsonify({'error': '章节编号必须从 1 开始'}), 400
+ 
+         detail = get_gallery_detail_data(gid, token, tuple(headers.items()), url_builder)
++        if not detail or not isinstance(detail.get('pages'), int) or detail['pages'] < 1:
++            return jsonify({'error': '无法获取有效画廊页数'}), 500
+         total_pages = (detail.get('pages') or 0) if detail else 0
+         total_chapters = max(1, math.ceil(total_pages / VIRTUAL_CHAPTER_SIZE))
+         if chapter_num > total_chapters:
+             return jsonify({'error': '章节不存在'}), 404
+ 
+-        processed_images = get_virtual_chapter_images_data(gid, token, chapter_num, tuple(headers.items()), url_builder)
++        processed_images = get_virtual_chapter_images_data(gid, token, chapter_num, tuple(headers.items()), url_builder, total_pages=total_pages)
+         if processed_images is None: return jsonify({'error': '无法获取画廊图片列表'}), 500
+         
+         title = detail.get('title', '') if detail else ''
+@@ -989,6 +1126,10 @@ def gallery_images(id: str, chapter: str = "1"):
+ def image_proxy():
+     image_url = request.args.get('url')
+     if not image_url: return jsonify({'error': '缺少图片 URL 参数'}), 400
++    try:
++        validate_image_proxy_url(image_url)
++    except ValueError:
++        return jsonify({'error': '无效或不允许的图片 URL'}), 400
+     try:
+         headers, _, default_width, default_quality = get_request_context()
+         max_width = int(request.args.get('width') or request.args.get('w') or default_width)
+@@ -1037,4 +1178,4 @@ def config():
+ def not_found(error): return jsonify({'error': '未找到请求的资源'}), 404
+ 
+ if __name__ == "__main__":
+-    app.run(host="0.0.0.0", port=8000)
+\ No newline at end of file
++    app.run(host="0.0.0.0", port=8000)
+diff --git a/requirements.txt b/requirements.txt
+deleted file mode 100644
+index 4db3c1d7df32e5ca7b15a05da49dea65a1dd111a..0000000000000000000000000000000000000000
+--- a/requirements.txt
++++ /dev/null
+@@ -1,6 +0,0 @@
+-flask
+-requests
+-beautifulsoup4
+-Pillow
+-cachetools
+-gunicorn
+diff --git a/src/main/kotlin/com/ehapi/EhAsyncClient.kt b/src/main/kotlin/com/ehapi/EhAsyncClient.kt
+index a36c5fcdbc500ad8ad9792b6954ba8b9aee7d221..b693ef69750bcdacfb6b223f96ae2084129b8abb 100644
+--- a/src/main/kotlin/com/ehapi/EhAsyncClient.kt
++++ b/src/main/kotlin/com/ehapi/EhAsyncClient.kt
+@@ -8,16 +8,11 @@ import com.ehapi.objects.EhImageFormat
+ import com.ehapi.objects.EhImageItem
+ import com.ehapi.objects.EhSearchResponse
+ import com.ehapi.objects.EhSourceConfig
+-import com.ehapi.objects.GDataRequest
+ import com.google.gson.Gson
+ import com.google.gson.JsonParser
+-import com.google.gson.reflect.TypeToken
+ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+-import okhttp3.MediaType.Companion.toMediaType
+ import okhttp3.Request
+-import okhttp3.RequestBody.Companion.toRequestBody
+ import java.io.File
+-import java.io.IOException
+ import java.util.concurrent.CompletableFuture
+ 
+ /**
+@@ -151,7 +146,8 @@ class EhAsyncClient internal constructor(private val client: EhClient) {
+      * 官方 E-Hentai gdata 异步查询单个画廊元数据。
+      */
+     fun getGalleryMetadata(gid: Long, token: String): CompletableFuture<EhResult<EhGalleryMetadata>> {
+-        return getGalleryMetadataList(listOf(gid to token)).thenApply { listRes ->
++        val source = getGalleryMetadataList(listOf(gid to token))
++        val result = source.thenApply { listRes ->
+             when (listRes) {
+                 is EhResult.Success -> {
+                     val item = listRes.data.firstOrNull()
+@@ -164,30 +160,14 @@ class EhAsyncClient internal constructor(private val client: EhClient) {
+                 is EhResult.Failure -> listRes
+             }
+         }
++        result.whenComplete { _, _ -> if (result.isCancelled) source.cancel(true) }
++        return result
+     }
+ 
+     /**
+      * 官方 E-Hentai gdata 异步批量查询元数据。
+      */
+     fun getGalleryMetadataList(gidList: List<Pair<Long, String>>): CompletableFuture<EhResult<List<EhGalleryMetadata>>> {
+-        val requestBody = GDataRequest().apply {
+-            gidList.forEach { (gid, token) -> addGallery(gid, token) }
+-        }
+-        val jsonPayload = gson.toJson(requestBody)
+-        val mediaType = EhConstants.MIME_JSON.toMediaType()
+-        val request = Request.Builder()
+-            .url(client.config.officialApiUrl)
+-            .post(jsonPayload.toRequestBody(mediaType))
+-            .build()
+-
+-        val type = object : TypeToken<List<EhGalleryMetadata>>() {}.type
+-        return client.executeRequestAsync(request, type) { body ->
+-            val root = JsonParser.parseString(body).asJsonObject
+-            if (root.has("error")) {
+-                throw IOException(root.get("error").asString)
+-            }
+-            val array = root.getAsJsonArray("gmetadata")
+-            gson.fromJson(array, type)
+-        }
++        return client.getGalleryMetadataListAsync(gidList)
+     }
+ }
+diff --git a/src/main/kotlin/com/ehapi/EhClient.kt b/src/main/kotlin/com/ehapi/EhClient.kt
+index dfccf5097a6f57127af5d2dd92d2fd904046138a..1cd96a7e84c4c9941563809f399a31a8594269a1 100644
+--- a/src/main/kotlin/com/ehapi/EhClient.kt
++++ b/src/main/kotlin/com/ehapi/EhClient.kt
+@@ -55,14 +55,22 @@ class EhClient @JvmOverloads constructor(
+     var config: EhConfig = config
+         private set
+ 
+-    /** 当前生效的 Cookie 请求头。 / Current Cookie header. */
++    private data class CookieState(val value: String?, val explicit: Boolean)
+     @Volatile
+-    var cookie: String? = config.cookie
++    private var cookieState = CookieState(config.cookie, config.cookie != null)
++
++    /** 显式 Cookie；默认未指定时继承基础客户端，赋值 null 则清除鉴权。 */
++    var cookie: String?
++        get() = cookieState.value
++        set(value) {
++            cookieState = CookieState(value, explicit = true)
++        }
+ 
+     @Volatile
+     private var baseClient: OkHttpClient? = baseClient
+ 
+     private val gson = Gson()
++    private val searchCursors = java.util.concurrent.ConcurrentHashMap<String, HttpUrl>()
+ 
+     @Volatile
+     private var httpClient: OkHttpClient = buildHttpClient(config, baseClient)
+@@ -85,13 +93,17 @@ class EhClient @JvmOverloads constructor(
+     /** 替换当前配置并重新初始化 HTTP 传输层。 / Updates configuration. */
+     fun updateConfig(newConfig: EhConfig) {
+         this.config = newConfig
+-        this.cookie = newConfig.cookie
++        // Once credentials were explicitly set/cleared, a config refresh must not
++        // restore authentication from the shared jar.
++        cookieState = CookieState(newConfig.cookie, cookieState.explicit || newConfig.cookie != null)
+         this.httpClient = buildHttpClient(newConfig, this.baseClient)
++        searchCursors.clear()
+     }
+ 
+     /** 更新 Cookie 凭据。 / Updates cookie. */
+     fun updateCookie(cookie: String?) {
+         this.cookie = cookie
++        searchCursors.clear()
+     }
+ 
+     /**
+@@ -100,8 +112,13 @@ class EhClient @JvmOverloads constructor(
+      */
+     fun getEffectiveBaseUrl(): String {
+         val base = config.normalizedBaseUrl()
+-        val currentCookie = this.cookie
+-        val hasIgneous = currentCookie != null && currentCookie.contains("igneous") && !currentCookie.contains("igneous=mystery")
++        val credentials = cookieState
++        val baseUrl = base.toHttpUrlOrNull()
++        val currentCookie = if (credentials.explicit) credentials.value else baseUrl?.let { url ->
++            baseClient?.cookieJar?.loadForRequest(url)?.joinToString("; ") { "${it.name}=${it.value}" }
++        }
++        val igneous = currentCookie?.split(';')?.map { it.trim() }?.firstOrNull { it.startsWith("igneous=") }?.substringAfter('=')
++        val hasIgneous = !igneous.isNullOrBlank() && igneous != "mystery"
+         if (base.contains("exhentai.org") && !hasIgneous) {
+             return "https://e-hentai.org/"
+         }
+@@ -110,6 +127,20 @@ class EhClient @JvmOverloads constructor(
+ 
+     private fun buildHttpClient(cfg: EhConfig, base: OkHttpClient? = null): OkHttpClient {
+         val builder = base?.newBuilder() ?: OkHttpClient.Builder()
++        val inheritedJar = base?.cookieJar ?: okhttp3.CookieJar.NO_COOKIES
++        builder.cookieJar(object : okhttp3.CookieJar {
++            override fun saveFromResponse(url: HttpUrl, cookies: List<okhttp3.Cookie>) = inheritedJar.saveFromResponse(url, cookies)
++
++            override fun loadForRequest(url: HttpUrl): List<okhttp3.Cookie> {
++                val existing = inheritedJar.loadForRequest(url)
++                if (url.host != "e-hentai.org" && !url.host.endsWith(".e-hentai.org") && url.host != "exhentai.org") return existing
++                val credentials = cookieState
++                val supplied = buildDirectCookie(credentials.value).split(';').mapNotNull { okhttp3.Cookie.parse(url, it.trim()) }
++                return existing.filter { item ->
++                    (!credentials.explicit || item.name !in AUTH_COOKIE_NAMES) && supplied.none { it.name == item.name }
++                } + supplied
++            }
++        })
+         if (cfg.dnsIps.isNotEmpty()) {
+             builder.dns(EhNetworking.dns(cfg.dnsIps))
+         }
+@@ -153,10 +184,10 @@ class EhClient @JvmOverloads constructor(
+             // 5. Cookie: 直连模式下自动追加 nw=1 绕过警告，并合并用户 Cookie
+             val customCookie = this.cookie
+             val existingCookie = original.header(EhConstants.HEADER_COOKIE)
+-            if (config.isDirectSite() || host.contains("e-hentai.org") || host.contains("exhentai.org")) {
+-                val mergedCookie = buildDirectCookie(customCookie ?: existingCookie)
++            if (host == "e-hentai.org" || host.endsWith(".e-hentai.org") || host == "exhentai.org") {
++                val mergedCookie = buildDirectCookie(customCookie)
+                 reqBuilder.header(EhConstants.HEADER_COOKIE, mergedCookie)
+-            } else if (!customCookie.isNullOrBlank() && existingCookie == null) {
++            } else if (!config.isDirectSite() && host == config.normalizedBaseUrl().toHttpUrlOrNull()?.host && !customCookie.isNullOrBlank() && existingCookie == null) {
+                 reqBuilder.header(EhConstants.HEADER_COOKIE, customCookie)
+             }
+ 
+@@ -205,14 +236,19 @@ class EhClient @JvmOverloads constructor(
+         customParser: ((String) -> T)? = null,
+     ): CompletableFuture<EhResult<T>> {
+         val future = CompletableFuture<EhResult<T>>()
+-        httpClient.newCall(request).enqueue(object : Callback {
++        val call = httpClient.newCall(request)
++        future.whenComplete { _, _ -> if (future.isCancelled) call.cancel() }
++        call.enqueue(object : Callback {
+             override fun onFailure(call: Call, e: IOException) {
+                 future.complete(EhResult.failure(cause = e))
+             }
+ 
+             override fun onResponse(call: Call, response: Response) {
+-                val result = parseResponse(response, type, customParser)
+-                future.complete(result)
++                try {
++                    future.complete(parseResponse(response, type, customParser))
++                } catch (e: Exception) {
++                    future.complete(EhResult.failure(httpCode = response.code, cause = e))
++                }
+             }
+         })
+         return future
+@@ -325,24 +361,43 @@ class EhClient @JvmOverloads constructor(
+         return executeRequest(request, EhSearchResponse::class.java)
+     }
+ 
+-    private fun searchDirect(query: String, page: Int): EhResult<EhSearchResponse> {
+-        val targetPage = (page - 1).coerceAtLeast(0)
+-        val httpUrl = getEffectiveBaseUrl().toHttpUrlOrNull()
++    @JvmOverloads
++    fun getPopularComics(page: Int = 1): EhResult<EhSearchResponse> =
++        if (config.isDirectSite()) searchDirect("", page, "popular") else searchProxy("", page)
++
++    private fun searchDirect(query: String, page: Int, path: String = ""): EhResult<EhSearchResponse> {
++        val key = "${getEffectiveBaseUrl()}|$path|${query.trim()}"
++        val requestedPage = page.coerceAtLeast(1)
++        if (requestedPage > 1 && searchCursors["$key|$requestedPage"] == null) {
++            val previous = searchDirect(query, requestedPage - 1, path)
++            if (previous is EhResult.Failure) return previous
++            if (searchCursors["$key|$requestedPage"] == null) {
++                return EhResult.success(EhSearchResponse(requestedPage, false, emptyList()))
++            }
++        }
++        val httpUrl = searchCursors["$key|$requestedPage"].takeIf { requestedPage > 1 }
++            ?: (getEffectiveBaseUrl() + path).toHttpUrlOrNull()
+             ?.newBuilder()
+             ?.apply {
+                 if (query.isNotBlank()) {
+                     addQueryParameter("f_search", query.trim())
+                 }
+-                if (targetPage > 0) {
+-                    addQueryParameter("page", targetPage.toString())
+-                }
+             }
+             ?.build()
+             ?: return EhResult.failure(message = "Invalid URL")
+ 
+         val request = Request.Builder().url(httpUrl).get().build()
+         return executeRequest(request, EhSearchResponse::class.java) { html ->
+-            com.ehapi.parser.EhParser.parseGalleryList(html, requestedPage = page)
++            val doc = org.jsoup.Jsoup.parse(html, httpUrl.toString())
++            val parsed = com.ehapi.parser.EhParser.parseGalleryList(html, requestedPage = requestedPage)
++            if (requestedPage == 1) searchCursors.keys.removeIf { it.startsWith("$key|") }
++            val next = doc.selectFirst("a#dnext[href], a#unext[href]")?.absUrl("href")?.toHttpUrlOrNull()
++            if (next != null && next.host == httpUrl.host) {
++                searchCursors["$key|${requestedPage + 1}"] = next
++            } else {
++                searchCursors.remove("$key|${requestedPage + 1}")
++            }
++            parsed
+         }
+     }
+ 
+@@ -395,6 +450,7 @@ class EhClient @JvmOverloads constructor(
+             detail.tags = meta.tags ?: emptyList()
+             return EhResult.success(detail)
+         }
++        if (metaRes is EhResult.Failure && metaRes.httpCode in setOf(401, 403, 429)) return metaRes
+ 
+         // 2. 回退到直接抓取画廊页面
+         val detailUrl = "${getEffectiveBaseUrl()}g/$gid/$token/"
+@@ -432,13 +488,33 @@ class EhClient @JvmOverloads constructor(
+         val parsed = parseComicId(comicId)
+             ?: return EhResult.failure(message = "Invalid comicId format: $comicId (expected gid_token)")
+         val (gid, token) = parsed
+-        val pageIndex = (chapter - 1).coerceAtLeast(0)
+-        val previewUrl = "${getEffectiveBaseUrl()}g/$gid/$token/?p=$pageIndex"
+-        val request = Request.Builder().url(previewUrl).get().build()
+-        return executeRequest(request, EhChapterImages::class.java) { html ->
+-            val previewItems = com.ehapi.parser.EhParser.parsePreviewImages(html)
+-            EhChapterImages("Part $chapter", previewItems)
++        val start = (chapter.coerceAtLeast(1) - 1) * 20 + 1
++        var totalPages = Int.MAX_VALUE
++        fun fetchPreview(index: Int): EhResult<List<EhImageItem>> {
++            val request = Request.Builder().url("${getEffectiveBaseUrl()}g/$gid/$token/?p=$index").get().build()
++            return executeRequest(request, EhChapterImages::class.java) { html ->
++                if (index == 0) {
++                    totalPages = com.ehapi.parser.EhParser.parseGalleryPageCount(html).takeIf { it > 0 } ?: Int.MAX_VALUE
++                }
++                com.ehapi.parser.EhParser.parsePreviewImages(html).also { require(it.isNotEmpty()) { "Gallery previews unavailable" } }
++            }
++        }
++        val first = fetchPreview(0)
++        if (first is EhResult.Failure) return first
++        val perPage = first.getOrThrow().size
++        val end = (start + 19).coerceAtMost(totalPages)
++        if (start > end) return EhResult.success(EhChapterImages("Part $chapter", emptyList()))
++        val images = mutableListOf<EhImageItem>()
++        for (index in (start - 1) / perPage..(end - 1) / perPage) {
++            val result = if (index == 0) first else fetchPreview(index)
++            if (result is EhResult.Failure) return result
++            images += result.getOrThrow().filter { item ->
++                val number = item.url.substringAfterLast('-').substringBefore('?').toIntOrNull()
++                number != null && number in start..end
++            }
++            if (result.getOrThrow().size < perPage) break
+         }
++        return EhResult.success(EhChapterImages("Part $chapter", images.distinctBy { it.url }))
+     }
+ 
+     /**
+@@ -580,25 +656,39 @@ class EhClient @JvmOverloads constructor(
+      * @param gidList 画廊 gid 与 token 对列表
+      */
+     fun getGalleryMetadataList(gidList: List<Pair<Long, String>>): EhResult<List<EhGalleryMetadata>> {
++        return executeRequest(galleryMetadataRequest(gidList), galleryMetadataType, ::parseGalleryMetadata)
++    }
++
++    internal fun getGalleryMetadataListAsync(gidList: List<Pair<Long, String>>): CompletableFuture<EhResult<List<EhGalleryMetadata>>> {
++        return executeRequestAsync(galleryMetadataRequest(gidList), galleryMetadataType, ::parseGalleryMetadata)
++    }
++
++    private fun galleryMetadataRequest(gidList: List<Pair<Long, String>>): Request {
+         val requestBody = GDataRequest().apply {
+             gidList.forEach { (gid, token) -> addGallery(gid, token) }
+         }
+         val jsonPayload = gson.toJson(requestBody)
+         val mediaType = EhConstants.MIME_JSON.toMediaType()
+-        val request = Request.Builder()
+-            .url(config.officialApiUrl)
++        return Request.Builder()
++            .url(if (getEffectiveBaseUrl().toHttpUrlOrNull()?.host == "exhentai.org" && config.officialApiUrl == EhConstants.DEFAULT_OFFICIAL_API_URL) "https://exhentai.org/api.php" else config.officialApiUrl)
+             .post(jsonPayload.toRequestBody(mediaType))
+             .build()
++    }
+ 
+-        val type = object : TypeToken<List<EhGalleryMetadata>>() {}.type
+-        return executeRequest(request, type) { body ->
+-            val root = JsonParser.parseString(body).asJsonObject
+-            if (root.has("error")) {
+-                throw IOException(root.get("error").asString)
+-            }
+-            val array = root.getAsJsonArray("gmetadata")
+-            gson.fromJson(array, type)
++    // Preserve explicit parameterization for R8, shared by both request modes.
++    private val galleryMetadataType: Type = TypeToken.getParameterized(List::class.java, EhGalleryMetadata::class.java).type
++
++    private fun parseGalleryMetadata(body: String): List<EhGalleryMetadata> {
++        val root = JsonParser.parseString(body).asJsonObject
++        if (root.has("error")) {
++            throw IOException(root.get("error").asString)
++        }
++        val array = root.getAsJsonArray("gmetadata")
++            ?: throw IOException("Missing gallery metadata")
++        array.forEach { element ->
++            if (element.asJsonObject.has("error")) throw IOException(element.asJsonObject.get("error").asString)
+         }
++        return gson.fromJson(array, galleryMetadataType)
+     }
+ 
+     /**
+@@ -628,6 +718,7 @@ class EhClient @JvmOverloads constructor(
+     }
+ 
+     companion object {
++        private val AUTH_COOKIE_NAMES = setOf("ipb_member_id", "ipb_pass_hash", "igneous")
+         private val GALLERY_URL_PATTERN = Pattern.compile("/g/(\\d+)/([a-f0-9]+)/?")
+ 
+         /** 快速创建 [EhClient] 客户端。 / Factory method for Java callers. */
+diff --git a/src/main/kotlin/com/ehapi/EhConfig.kt b/src/main/kotlin/com/ehapi/EhConfig.kt
+index e14f6cd068111ff00fe83499c1f2db45194a0b76..09a5612eb2c445a75f4ca46db910f3fa478f0514 100644
+--- a/src/main/kotlin/com/ehapi/EhConfig.kt
++++ b/src/main/kotlin/com/ehapi/EhConfig.kt
+@@ -1,6 +1,7 @@
+ package com.ehapi
+ 
+ import com.ehapi.objects.EhImageFormat
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+ 
+ /**
+  * [EhClient] 的不可变配置实体。
+@@ -47,8 +48,8 @@ data class EhConfig @JvmOverloads constructor(
+ 
+     /** 判断当前是否直接面向 E-Hentai / ExHentai 官方站（走原生解析而不是中转 REST 代理）。 */
+     fun isDirectSite(): Boolean {
+-        val lower = normalizedBaseUrl().lowercase()
+-        return lower.contains("e-hentai.org") || lower.contains("exhentai.org")
++        val host = normalizedBaseUrl().toHttpUrlOrNull()?.host
++        return host == "e-hentai.org" || host == "exhentai.org"
+     }
+ 
+     /** 基于当前配置创建 Builder。 / Creates a [Builder] pre-populated with current settings. */
+diff --git a/src/main/kotlin/com/ehapi/EhDownloader.kt b/src/main/kotlin/com/ehapi/EhDownloader.kt
+index 1d0c0dc6334f27cb9489ccc5ee9efc2d7205e90d..e4a2b76c0a2ff6d660914c6b4e3e50bb762738b5 100644
+--- a/src/main/kotlin/com/ehapi/EhDownloader.kt
++++ b/src/main/kotlin/com/ehapi/EhDownloader.kt
+@@ -1,6 +1,9 @@
+ package com.ehapi
+ 
+ import com.ehapi.objects.EhImageItem
++import com.ehapi.parser.EhParser
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrl
+ import okhttp3.OkHttpClient
+ import okhttp3.Request
+ import java.io.File
+@@ -57,6 +60,22 @@ object EhDownloader {
+         OkHttpClient.Builder().build()
+     }
+ 
++    private val sensitiveHeaders = setOf("Cookie", "Cookie2", "Authorization", "Proxy-Authorization")
++
++    private fun sameOrigin(first: HttpUrl, second: HttpUrl): Boolean =
++        first.scheme == second.scheme && first.host == second.host && first.port == second.port
++
++    private fun scopedClient(client: OkHttpClient, origin: HttpUrl): OkHttpClient =
++        client.newBuilder().addNetworkInterceptor { chain ->
++            val request = chain.request()
++            // Network interceptors also run on redirect follow-ups, after cookie
++            // jars and application interceptors have populated the headers.
++            val scopedRequest = if (sameOrigin(origin, request.url)) request else request.newBuilder().apply {
++                sensitiveHeaders.forEach { removeHeader(it) }
++            }.build()
++            chain.proceed(scopedRequest)
++        }.build()
++
+     /**
+      * 过滤净化文件名中的非法字符，防止路径穿越及系统无法创建文件。
+      */
+@@ -136,16 +155,87 @@ object EhDownloader {
+         headers: Map<String, String>? = null,
+         client: OkHttpClient = defaultHttpClient,
+     ): ByteArray {
+-        val reqBuilder = Request.Builder().url(url)
+-        headers?.forEach { (k, v) -> reqBuilder.header(k, v) }
+-        val call = client.newCall(reqBuilder.build())
+-        val response = call.execute()
+-        if (!response.isSuccessful) {
+-            val code = response.code
+-            response.close()
+-            throw IOException("Download failed with HTTP $code for url: $url")
++        return fetchBytes(url, headers, client, requireImage = false)
++    }
++
++    private fun resolveImageUrl(url: String, headers: Map<String, String>?, client: OkHttpClient): String {
++        val parsed = url.toHttpUrl()
++        if (!parsed.encodedPath.matches(Regex("/s/[^/]+/\\d+-\\d+/?"))) return url
++        val request = Request.Builder().url(parsed).apply {
++            headers?.forEach { (key, value) -> header(key, value) }
++        }.build()
++        return client.newCall(request).execute().use { response ->
++            if (!response.isSuccessful) throw IOException("Viewer failed with HTTP ${response.code}")
++            val source = response.body?.string() ?: throw IOException("Empty viewer response")
++            val image = EhParser.parseViewerImageUrl(source) ?: throw IOException("Viewer image unavailable: $url")
++            response.request.url.resolve(image)?.toString() ?: throw IOException("Invalid viewer image URL: $image")
++        }
++    }
++
++    private fun fetchBytes(
++        url: String,
++        headers: Map<String, String>?,
++        client: OkHttpClient,
++        requireImage: Boolean,
++    ): ByteArray {
++        val origin = url.toHttpUrl()
++        val transport = scopedClient(client, origin)
++        val imageUrl = resolveImageUrl(url, headers, transport)
++        val target = imageUrl.toHttpUrl()
++        val reqBuilder = Request.Builder().url(target)
++        headers?.forEach { (k, v) ->
++            if (sameOrigin(origin, target) || sensitiveHeaders.none { it.equals(k, ignoreCase = true) }) {
++                reqBuilder.header(k, v)
++            }
++        }
++        if (imageUrl != url && reqBuilder.build().header("Referer") == null) reqBuilder.header("Referer", url)
++        val call = transport.newCall(reqBuilder.build())
++        return call.execute().use { response ->
++            if (!response.isSuccessful) throw IOException("Download failed with HTTP ${response.code} for url: $url")
++            val body = response.body ?: throw IOException("Empty response body for url: $url")
++            val contentType = body.contentType()
++            if (contentType?.subtype == "html" || contentType?.subtype == "xhtml+xml") {
++                throw IOException("Expected image response, received $contentType for url: $url")
++            }
++            val bytes = body.bytes()
++            if ((requireImage || imageUrl != url) && contentType?.type != "image") {
++                val genericBinary = contentType == null ||
++                    (contentType.type == "application" && contentType.subtype in setOf("octet-stream", "binary", "x-binary")) ||
++                    (contentType.type == "binary" && contentType.subtype == "octet-stream")
++                if (!genericBinary || !hasImageSignature(bytes)) {
++                    throw IOException("Expected image response, received $contentType for url: $url")
++                }
++            }
++            bytes
++        }
++    }
++
++    private fun hasImageSignature(bytes: ByteArray): Boolean {
++        fun matches(offset: Int, vararg signature: Int): Boolean =
++            bytes.size >= offset + signature.size && signature.indices.all {
++                (bytes[offset + it].toInt() and 0xff) == signature[it]
++            }
++        fun ascii(offset: Int, text: String): Boolean =
++            bytes.size >= offset + text.length && text.indices.all { bytes[offset + it].toInt() == text[it].code }
++
++        if (matches(0, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) ||
++            matches(0, 0xff, 0xd8, 0xff) || ascii(0, "GIF87a") || ascii(0, "GIF89a") ||
++            (ascii(0, "RIFF") && ascii(8, "WEBP")) ||
++            (bytes.size >= 14 && ascii(0, "BM")) ||
++            matches(0, 0x49, 0x49, 0x2a, 0x00) || matches(0, 0x4d, 0x4d, 0x00, 0x2a) ||
++            matches(0, 0x00, 0x00, 0x01, 0x00) || matches(0, 0xff, 0x0a) ||
++            matches(0, 0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a)
++        ) return true
++
++        // AVIF/HEIF use an ISO base media ftyp box. Do not accept arbitrary
++        // video files merely because they also contain an ftyp box.
++        if (bytes.size < 16 || !ascii(4, "ftyp")) return false
++        val boxSize = (0..3).fold(0L) { size, i -> (size shl 8) or (bytes[i].toLong() and 0xff) }
++        if (boxSize < 16 || boxSize > bytes.size || boxSize % 4 != 0L) return false
++        val brands = setOf("avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "msf1")
++        return brands.any { ascii(8, it) } || (16 until boxSize.toInt() step 4).any { offset ->
++            brands.any { ascii(offset, it) }
+         }
+-        return response.body?.bytes() ?: throw IOException("Empty response body for url: $url")
+     }
+ 
+     /**
+@@ -159,7 +249,7 @@ object EhDownloader {
+         headers: Map<String, String>? = null,
+         client: OkHttpClient = defaultHttpClient,
+     ): File {
+-        val bytes = fetchImageBytes(url, headers, client)
++        val bytes = fetchBytes(url, headers, client, requireImage = true)
+         writeAtomically(targetFile, bytes)
+         return targetFile
+     }
+@@ -196,10 +286,12 @@ object EhDownloader {
+         try {
+             val futures = images.mapIndexed { index, item ->
+                 CompletableFuture.runAsync({
+-                    val extension = inferExtension(item.url)
++                    val transport = scopedClient(client, item.url.toHttpUrl())
++                    val imageUrl = resolveImageUrl(item.url, null, transport)
++                    val extension = inferExtension(imageUrl)
+                     val filename = String.format("%s%03d.%s", filenamePrefix, index + 1, extension)
+                     val targetFile = File(destinationDir, filename)
+-                    downloadImage(item.url, targetFile, client = client)
++                    downloadImage(imageUrl, targetFile, headers = mapOf("Referer" to item.url), client = transport)
+                     fileMap[index] = targetFile
+ 
+                     val current = completedCount.incrementAndGet()
+diff --git a/src/main/kotlin/com/ehapi/parser/EhParser.kt b/src/main/kotlin/com/ehapi/parser/EhParser.kt
+index 5ab171f26915eebb41177e40efa056f80cbb5a79..05c401e9ee70264e337c32551cafe6547d33dd7b 100644
+--- a/src/main/kotlin/com/ehapi/parser/EhParser.kt
++++ b/src/main/kotlin/com/ehapi/parser/EhParser.kt
+@@ -42,7 +42,7 @@ object EhParser {
+         // 1. 尝试解析表格模式 (table.itg - Minimal / Compact / Extended)
+         val tableRows = doc.select("table.itg tr")
+         for (row in tableRows) {
+-            val nameCell = row.selectFirst("td.glname, td.gl3c, td.gl3m") ?: continue
++            val nameCell = row.selectFirst("td.glname, td.gl3c, td.gl3m, td.gl2e") ?: continue
+             val linkTag = nameCell.selectFirst("a[href*=/g/]") ?: continue
+             val href = linkTag.attr("href")
+             val (gid, token) = extractGidAndToken(href) ?: continue
+@@ -50,14 +50,15 @@ object EhParser {
+             val titleElem = linkTag.selectFirst("div.glink") ?: linkTag
+             val title = titleElem.text().trim()
+ 
+-            // 封面缩略图
+-            var thumbUrl: String? = null
+-            val thumbCell = row.selectFirst("td.gl2c, td.glthumb, td.gl1c")
+-            if (thumbCell != null) {
+-                val img = thumbCell.selectFirst("img")
+-                thumbUrl = img?.attr("data-src")?.takeIf { it.isNotBlank() }
+-                    ?: img?.attr("src")?.takeIf { it.isNotBlank() }
+-            }
++            // 封面缩略图（兼容 Minimal / Compact / Extended 模式，支持 data-src 懒加载与剔除占位图）
++            val img = row.selectFirst("div.glthumb img, td.glthumb img, td.gl1e img, td.gl2m img, td.gl2c div.glthumb img")
++                ?: row.select("img").firstOrNull {
++                    val u = it.attr("data-src").ifBlank { it.attr("src") }
++                    u.isNotBlank() && !u.startsWith("data:") && !u.contains("td.png") && !u.contains("blank.gif")
++                }
++            val dataSrc = img?.attr("data-src")?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
++            val src = img?.attr("src")?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
++            val thumbUrl = dataSrc ?: src
+ 
+             // 页数
+             var pages: Int? = null
+@@ -89,9 +90,14 @@ object EhParser {
+                     ?: elem.selectFirst("img")?.attr("alt")?.trim()
+                     ?: "Gallery $gid"
+ 
+-                val img = elem.selectFirst("div.gl3t img, img")
+-                val thumbUrl = img?.attr("data-src")?.takeIf { it.isNotBlank() }
+-                    ?: img?.attr("src")?.takeIf { it.isNotBlank() }
++                val img = elem.selectFirst("div.gl3t img")
++                    ?: elem.select("img").firstOrNull {
++                        val u = it.attr("data-src").ifBlank { it.attr("src") }
++                        u.isNotBlank() && !u.startsWith("data:") && !u.contains("blank.gif")
++                    }
++                val dataSrc = img?.attr("data-src")?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
++                val src = img?.attr("src")?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
++                val thumbUrl = dataSrc ?: src
+ 
+                 var pages: Int? = null
+                 val pagesMatcher = PATTERN_PAGES.matcher(elem.text())
+@@ -109,9 +115,22 @@ object EhParser {
+             }
+         }
+ 
++        val emptyResult = doc.select("p").any {
++            it.text().trim().matches(Regex("No hits(?: found)?[.!]?", RegexOption.IGNORE_CASE))
++        }
++        if (doc.text().contains("Your IP address has been", ignoreCase = true) ||
++            (galleries.isEmpty() && doc.selectFirst(".itg, a#dnext[href], a#unext[href]") == null && !emptyResult)
++        ) {
++            throw java.io.IOException("Gallery list unavailable; check account access or IP limits")
++        }
++
+         // 3. 判断是否有下一页 (分页导航 table.ptt 或 div.searchnav)
+         var hasNext = false
++        val cursorLink = doc.selectFirst("a#dnext[href], a#unext[href]")
+         val ptt = doc.selectFirst("table.ptt, div.searchnav")
++        if (cursorLink != null) {
++            hasNext = cursorLink.attr("href").isNotBlank()
++        }
+         if (ptt != null) {
+             val nextLink = ptt.selectFirst("a#unext")
+                 ?: ptt.select("td").lastOrNull()?.selectFirst("a")
+@@ -135,9 +154,11 @@ object EhParser {
+         val doc = Jsoup.parse(html)
+         val comicId = "${gid}_$token"
+ 
+-        val title = doc.selectFirst("#gn")?.text()?.trim()
+-            ?: doc.selectFirst("h1")?.text()?.trim()
+-            ?: "Gallery $gid"
++        val title = doc.selectFirst("#gn")?.text()?.trim()?.takeIf { it.isNotEmpty() }
++            ?: doc.selectFirst("#gj")?.text()?.trim()?.takeIf { it.isNotEmpty() }
++            ?: throw java.io.IOException("Gallery title unavailable; check account access")
++        val pageCount = galleryPageCount(doc)
++        if (pageCount <= 0) throw java.io.IOException("Gallery length unavailable; invalid gallery response")
+         val titleJpn = doc.selectFirst("#gj")?.text()?.trim()
+ 
+         // 封面图
+@@ -168,21 +189,6 @@ object EhParser {
+             }
+         }
+ 
+-        // 页数
+-        var pageCount = 0
+-        val gddRows = doc.select("#gdd tr")
+-        for (row in gddRows) {
+-            val label = row.selectFirst("td.gdt1")?.text()?.trim() ?: ""
+-            val value = row.selectFirst("td.gdt2")?.text()?.trim() ?: ""
+-            if (label.contains("Length", ignoreCase = true)) {
+-                val m = Pattern.compile("(\\d+)").matcher(value)
+-                if (m.find()) {
+-                    pageCount = m.group(1).toIntOrNull() ?: 0
+-                }
+-                break
+-            }
+-        }
+-
+         // 标签解析
+         val tags = mutableListOf<String>()
+         val tagRows = doc.select("#taglist tr")
+@@ -211,6 +217,15 @@ object EhParser {
+         return detail
+     }
+ 
++    internal fun parseGalleryPageCount(html: String): Int = galleryPageCount(Jsoup.parse(html))
++
++    private fun galleryPageCount(doc: Document): Int {
++        val row = doc.select("#gdd tr").firstOrNull {
++            it.selectFirst("td.gdt1")?.text()?.contains("Length", ignoreCase = true) == true
++        } ?: return 0
++        return Regex("\\d+").find(row.selectFirst("td.gdt2")?.text().orEmpty())?.value?.toIntOrNull() ?: 0
++    }
++
+     /**
+      * 解析画廊缩略图预览列表 (#gdt)。
+      *
+diff --git a/src/test/kotlin/com/ehapi/EhAuditRegressionTest.kt b/src/test/kotlin/com/ehapi/EhAuditRegressionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..256874bf12f799f0d1f7bedf07531595ed6fef18
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/EhAuditRegressionTest.kt
+@@ -0,0 +1,252 @@
++package com.ehapi
++
++import com.ehapi.objects.EhImageItem
++import com.ehapi.parser.EhParser
++import mockwebserver3.MockResponse
++import mockwebserver3.MockWebServer
++import okhttp3.Call
++import okhttp3.Cookie
++import okhttp3.CookieJar
++import okhttp3.EventListener
++import okhttp3.HttpUrl
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Protocol
++import okhttp3.Response
++import okhttp3.ResponseBody
++import okio.Buffer
++import okio.ForwardingSource
++import okio.buffer
++import org.junit.jupiter.api.Assertions.*
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.junit.jupiter.params.ParameterizedTest
++import org.junit.jupiter.params.provider.ValueSource
++import java.io.File
++import java.io.IOException
++import java.net.InetAddress
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++
++class EhAuditRegressionTest {
++    @TempDir
++    lateinit var directory: File
++
++    @Test
++    fun `clearing or partially replacing credentials excludes all inherited authentication`() {
++        MockWebServer().use { server ->
++            server.start()
++            val jar = object : CookieJar {
++                override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = Unit
++                override fun loadForRequest(url: HttpUrl) = listOf("ipb_member_id", "ipb_pass_hash", "igneous", "uconfig").map {
++                    Cookie.Builder().name(it).value("old").domain(url.host).build()
++                }
++            }
++            val transport = OkHttpClient.Builder().cookieJar(jar)
++                .dns { listOf(InetAddress.getByName("127.0.0.1")) }.build()
++            val client = EhClient(EhConfig(baseUrl = "http://e-hentai.org:${server.port}/", cookie = "ipb_member_id=first"), transport)
++            for (credentials in listOf(null, "ipb_member_id=new")) {
++                client.updateCookie(credentials)
++                server.enqueue(MockResponse.Builder().body("<p>No hits found.</p>").build())
++                assertTrue(client.searchComics().isSuccess)
++                val sent = server.takeRequest().headers["Cookie"].orEmpty()
++                assertFalse(sent.contains("ipb_pass_hash="), sent)
++                assertFalse(sent.contains("igneous="), sent)
++                assertFalse(sent.contains("ipb_member_id=old"), sent)
++                assertTrue(sent.contains("uconfig=old"), sent)
++                assertEquals(credentials != null, sent.contains("ipb_member_id=new"))
++            }
++            // The shared jar remains available to its other consumers.
++            assertEquals(4, jar.loadForRequest(server.url("/")).size)
++        }
++    }
++
++    @Test
++    fun `asynchronous body read failure completes future and closes response`() {
++        val closed = AtomicBoolean()
++        val body = object : ResponseBody() {
++            private val failingSource = object : ForwardingSource(Buffer()) {
++                override fun read(sink: Buffer, byteCount: Long): Long = throw IOException("body read failed")
++                override fun close() { closed.set(true) }
++            }.buffer()
++            override fun contentType() = "application/json".toMediaType()
++            override fun contentLength() = -1L
++            override fun source() = failingSource
++        }
++        val transport = OkHttpClient.Builder().addInterceptor { chain ->
++            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
++                .code(200).message("OK").body(body).build()
++        }.build()
++        val result = EhClient(baseClient = transport).async.health().get(5, TimeUnit.SECONDS)
++        assertTrue(result.isFailure)
++        assertEquals("body read failed", result.getFailureOrNull()?.cause?.message)
++        assertTrue(closed.get())
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `cancelling network future cancels underlying call`(singleMetadata: Boolean) {
++        val started = CountDownLatch(1)
++        val release = CountDownLatch(1)
++        val cancelled = CountDownLatch(1)
++        val transport = OkHttpClient.Builder().eventListener(object : EventListener() {
++            override fun canceled(call: Call) { cancelled.countDown() }
++        }).addInterceptor {
++            started.countDown()
++            check(release.await(5, TimeUnit.SECONDS))
++            throw IOException("released")
++        }.build()
++        val async = EhClient(baseClient = transport).async
++        val future = if (singleMetadata) async.getGalleryMetadata(123, "abcdef") else async.health()
++        try {
++            assertTrue(started.await(5, TimeUnit.SECONDS))
++            assertTrue(future.cancel(true))
++            assertTrue(cancelled.await(5, TimeUnit.SECONDS))
++        } finally {
++            release.countDown()
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["""{"error":"account unavailable"}""", """{"gmetadata":[{"gid":123,"error":"Key missing"}]}""", "{}"])
++    fun `sync and async metadata reject the same errors`(body: String) {
++        MockWebServer().use { server ->
++            server.start()
++            repeat(2) { server.enqueue(MockResponse.Builder().body(body).build()) }
++            val client = EhClient(EhConfig(officialApiUrl = server.url("/custom-api").toString()))
++            val sync = client.getGalleryMetadataList(listOf(123L to "abcdef"))
++            val async = client.async.getGalleryMetadataList(listOf(123L to "abcdef")).get(5, TimeUnit.SECONDS)
++            assertTrue(sync.isFailure)
++            assertTrue(async.isFailure)
++            assertEquals(sync.getFailureOrNull()?.message, async.getFailureOrNull()?.message)
++            assertEquals("/custom-api", server.takeRequest().url.encodedPath)
++            assertEquals("/custom-api", server.takeRequest().url.encodedPath)
++        }
++    }
++
++    @Test
++    fun `async metadata selects Ex endpoint and honors explicit override`() {
++        MockWebServer().use { server ->
++            server.start()
++            val requested = mutableListOf<String>()
++            val transport = OkHttpClient.Builder().addInterceptor { chain ->
++                requested += chain.request().url.toString()
++                chain.proceed(chain.request().newBuilder().url(server.url("/api.php")).build())
++            }.build()
++            val client = EhClient(EhConfig(baseUrl = "https://exhentai.org/", cookie = "igneous=valid"), transport)
++            repeat(2) { server.enqueue(MockResponse.Builder().body("""{"gmetadata":[{"gid":123,"token":"abcdef"}]}""").build()) }
++            assertTrue(client.async.getGalleryMetadata(123, "abcdef").get(5, TimeUnit.SECONDS).isSuccess)
++            client.updateConfig(client.config.copy(officialApiUrl = "https://metadata.example/custom"))
++            assertTrue(client.async.getGalleryMetadata(123, "abcdef").get(5, TimeUnit.SECONDS).isSuccess)
++            assertEquals(listOf("https://exhentai.org/api.php", "https://metadata.example/custom"), requested)
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = [
++        "<h1>Please log in</h1><form><input name='password'></form>",
++        "<h1>Maintenance</h1><p>Please try again later</p>",
++        "<p>Your IP address has been temporarily banned.</p>",
++        "<p>This gallery is unavailable.</p>",
++        "<img src='/sadpanda.jpg'>",
++    ])
++    fun `200 error HTML is neither a gallery nor an empty search`(html: String) {
++        assertThrows(IOException::class.java) { EhParser.parseGalleryDetail(html, 123, "abcdef") }
++        assertThrows(IOException::class.java) { EhParser.parseGalleryList(html) }
++        MockWebServer().use { server ->
++            server.start()
++            val client = routedClient(server)
++            server.enqueue(MockResponse.Builder().body("""{"gmetadata":[{"error":"Unavailable"}]}""").build())
++            server.enqueue(MockResponse.Builder().body(html).build())
++            val failure = client.getComicDetail("123_abcdef").getFailureOrNull()
++            assertNotNull(failure)
++            assertEquals(html, failure?.rawBody)
++            server.enqueue(MockResponse.Builder().body(html).build())
++            val searchFailure = client.searchComics().getFailureOrNull()
++            assertNotNull(searchFailure)
++            assertEquals(html, searchFailure?.rawBody)
++        }
++    }
++
++    @Test
++    fun `valid gallery and explicit no results page remain accepted`() {
++        val detail = EhParser.parseGalleryDetail("""
++            <h1 id='gn'>Title</h1><div id='gdd'><table><tr>
++            <td class='gdt1'>Length:</td><td class='gdt2'>40 pages</td></tr></table></div>
++        """, 123, "abcdef")
++        assertEquals("Title", detail.name)
++        assertEquals(40, detail.pageCount)
++        assertEquals(2, detail.totalChapters)
++        assertTrue(EhParser.parseGalleryList("<p>No hits found.</p>").results.isEmpty())
++    }
++
++    @Test
++    fun `rate limited metadata is preserved without HTML fallback`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().code(429).body("Too many requests").build())
++            val failure = routedClient(server).getComicDetail("123_abcdef").getFailureOrNull()
++            assertEquals(429, failure?.httpCode)
++            assertEquals(1, server.requestCount)
++        }
++    }
++
++    @Test
++    fun `chapter downloader resolves viewer before writing image bytes`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("<div id='i3'><img id='img' src='/full.png'></div>").build())
++            server.enqueue(MockResponse.Builder().addHeader("Content-Type", "image/png").body("image bytes").build())
++            val files = EhDownloader.downloadChapter(listOf(EhImageItem(server.url("/s/abc/123-1").toString())), directory)
++            assertEquals("page_001.png", files.single().name)
++            assertEquals("image bytes", files.single().readText())
++            assertEquals("/s/abc/123-1", server.takeRequest().url.encodedPath)
++            val imageRequest = server.takeRequest()
++            assertEquals("/full.png", imageRequest.url.encodedPath)
++            assertEquals(server.url("/s/abc/123-1").toString(), imageRequest.headers["Referer"])
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["text/html", "application/json", "application/octet-stream"])
++    fun `non image response cannot replace an existing image`(contentType: String) {
++        MockWebServer().use { server ->
++            server.start()
++            val target = File(directory, "existing.jpg").apply { writeText("original") }
++            server.enqueue(MockResponse.Builder().addHeader("Content-Type", contentType).body("<h1>Login</h1>").build())
++            assertThrows(IOException::class.java) { EhDownloader.downloadImage(server.url("/image.jpg").toString(), target) }
++            assertEquals("original", target.readText())
++            assertEquals(listOf("existing.jpg"), directory.listFiles()!!.map { it.name })
++        }
++    }
++
++    @Test
++    fun `raw proxy bytes still support binary output formats`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().addHeader("Content-Type", "application/octet-stream").body("LVGL bytes").build())
++            assertEquals("LVGL bytes", String(EhDownloader.fetchImageBytes(server.url("/image/proxy").toString())))
++        }
++    }
++
++    @Test
++    fun `unavailable viewer fails chapter without producing image files`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("<h1>Please log in</h1>").build())
++            assertThrows(java.util.concurrent.CompletionException::class.java) {
++                EhDownloader.downloadChapter(listOf(EhImageItem(server.url("/s/abc/123-1").toString())), directory)
++            }
++            assertTrue(directory.listFiles()!!.isEmpty())
++            assertEquals(1, server.requestCount)
++        }
++    }
++
++    private fun routedClient(server: MockWebServer): EhClient {
++        val transport = OkHttpClient.Builder().addInterceptor { chain ->
++            chain.proceed(chain.request().newBuilder().url(server.url(chain.request().url.encodedPath)).build())
++        }.build()
++        return EhClient(baseClient = transport)
++    }
++}
+diff --git a/src/test/kotlin/com/ehapi/EhCookieCompatibilityTest.kt b/src/test/kotlin/com/ehapi/EhCookieCompatibilityTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..09055916768afe044c5a7e245b5d2adb6a9b377c
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/EhCookieCompatibilityTest.kt
+@@ -0,0 +1,93 @@
++package com.ehapi
++
++import mockwebserver3.MockResponse
++import mockwebserver3.MockWebServer
++import okhttp3.Cookie
++import okhttp3.CookieJar
++import okhttp3.HttpUrl
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import org.junit.jupiter.api.Assertions.*
++import org.junit.jupiter.api.Test
++import java.net.InetAddress
++
++class EhCookieCompatibilityTest {
++    private val authNames = listOf("ipb_member_id", "ipb_pass_hash", "igneous")
++    private val inheritedJar = object : CookieJar {
++        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = Unit
++        override fun loadForRequest(url: HttpUrl) = (authNames + "uconfig").map {
++            Cookie.Builder().name(it).value("inherited").domain(url.host).build()
++        }
++    }
++    private fun transport() = OkHttpClient.Builder().cookieJar(inheritedJar)
++        .dns { listOf(InetAddress.getByName("127.0.0.1")) }.build()
++
++    private fun sent(client: EhClient, server: MockWebServer): String {
++        server.enqueue(MockResponse.Builder().body("ok").build())
++        val url = server.url("/").newBuilder().host("e-hentai.org").build()
++        client.rawHttpClient.newCall(Request.Builder().url(url).header("Cookie", "ipb_member_id=stale-header").build())
++            .execute().close()
++        return server.takeRequest().headers["Cookie"].orEmpty()
++    }
++
++    private fun assertCleared(cookie: String) {
++        authNames.forEach { assertFalse(cookie.contains("$it="), cookie) }
++        assertTrue(cookie.contains("uconfig=inherited"), cookie)
++        assertTrue(cookie.contains("nw=1"), cookie)
++    }
++
++    @Test
++    fun `default cookie inherits jar until explicitly cleared and config refresh cannot resurrect it`() {
++        MockWebServer().use { server ->
++            server.start()
++            val client = EhClient(baseClient = transport())
++            repeat(2) {
++                val cookie = sent(client, server)
++                authNames.forEach { assertTrue(cookie.contains("$it=inherited"), cookie) }
++                assertFalse(cookie.contains("stale-header"), cookie)
++                client.updateConfig(client.config.copy(timeoutSeconds = 15))
++            }
++            client.updateCookie(null)
++            assertCleared(sent(client, server))
++            client.updateConfig(client.config.copy(timeoutSeconds = 20))
++            assertCleared(sent(client, server))
++            assertEquals(4, inheritedJar.loadForRequest(server.url("/")).size)
++        }
++    }
++
++    @Test
++    fun `explicit config and partial replacements remain authoritative over jar`() {
++        MockWebServer().use { server ->
++            server.start()
++            val client = EhClient(EhConfig(cookie = "ipb_member_id=configured"), transport())
++            val configured = sent(client, server)
++            assertTrue(configured.contains("ipb_member_id=configured"), configured)
++            assertFalse(configured.contains("ipb_pass_hash="), configured)
++            assertFalse(configured.contains("igneous="), configured)
++            client.updateCookie("ipb_member_id=replacement; ipb_pass_hash=new")
++            val replaced = sent(client, server)
++            assertTrue(replaced.contains("ipb_member_id=replacement"), replaced)
++            assertTrue(replaced.contains("ipb_pass_hash=new"), replaced)
++            assertFalse(replaced.contains("igneous="), replaced)
++            client.cookie = null
++            assertCleared(sent(client, server))
++            client.updateConfig(client.config.copy(cookie = "ipb_member_id=from-config"))
++            assertTrue(sent(client, server).contains("ipb_member_id=from-config"))
++            client.updateConfig(client.config.copy(cookie = null))
++            assertCleared(sent(client, server))
++            assertCleared(sent(EhClient(EhConfig(cookie = ""), transport()), server))
++        }
++    }
++
++    @Test
++    fun `Ex routing recognizes inherited igneous but never resurrects cleared or incomplete credentials`() {
++        val client = EhClient(EhConfig(baseUrl = "https://exhentai.org/"), transport())
++        assertEquals("https://exhentai.org/", client.getEffectiveBaseUrl())
++        client.updateCookie(null)
++        assertEquals("https://e-hentai.org/", client.getEffectiveBaseUrl())
++        client.updateCookie("ipb_member_id=explicit")
++        assertEquals("https://e-hentai.org/", client.getEffectiveBaseUrl())
++        client.updateCookie("igneous=explicit")
++        assertEquals("https://exhentai.org/", client.getEffectiveBaseUrl())
++    }
++}
+diff --git a/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt b/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f340eb34f728c42ee4bda53950533f76b5cb22c
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt
+@@ -0,0 +1,164 @@
++package com.ehapi
++
++import com.ehapi.objects.EhImageItem
++import mockwebserver3.MockResponse
++import mockwebserver3.MockWebServer
++import mockwebserver3.RecordedRequest
++import okhttp3.OkHttpClient
++import okio.Buffer
++import org.junit.jupiter.api.Assertions.*
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.io.TempDir
++import org.junit.jupiter.params.ParameterizedTest
++import org.junit.jupiter.params.provider.ValueSource
++import java.awt.image.BufferedImage
++import java.io.ByteArrayOutputStream
++import java.io.File
++import java.io.IOException
++import java.net.InetAddress
++import javax.imageio.ImageIO
++
++class EhDownloadCompatibilityTest {
++    @TempDir lateinit var directory: File
++
++    private val credentials = mapOf(
++        "cOoKiE" to "ipb_pass_hash=secret",
++        "Cookie2" to "legacy=secret",
++        "aUtHoRiZaTiOn" to "Bearer secret",
++        "Proxy-Authorization" to "Basic secret",
++        "X-Trace" to "keep",
++    )
++
++    private fun image(format: String = "png"): ByteArray = ByteArrayOutputStream().use { output ->
++        check(ImageIO.write(BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB), format, output))
++        output.toByteArray()
++    }
++
++    private fun binary(bytes: ByteArray, mime: String = "application/octet-stream"): MockResponse =
++        MockResponse.Builder().apply {
++            if (mime.isNotEmpty()) addHeader("Content-Type", mime)
++            body(Buffer().write(bytes))
++        }.build()
++
++    private fun transport(injectCredentials: Boolean = false): OkHttpClient = OkHttpClient.Builder()
++        .dns { listOf(InetAddress.getByName("127.0.0.1")) }
++        .apply {
++            if (injectCredentials) addInterceptor { chain ->
++                val request = chain.request().newBuilder().apply {
++                    credentials.forEach { (name, value) -> header(name, value) }
++                }.build()
++                chain.proceed(request)
++            }
++        }.build()
++
++    private fun assertCredentials(request: RecordedRequest, present: Boolean) {
++        credentials.forEach { (name, value) ->
++            if (name == "X-Trace" || present) assertEquals(value, request.headers[name], name)
++            else assertNull(request.headers[name], name)
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["", "application/octet-stream", "APPLICATION/OCTET-STREAM", "binary/octet-stream", "application/binary"])
++    fun `real images with missing or binary MIME are saved unchanged`(mime: String) {
++        MockWebServer().use { server ->
++            server.start()
++            for (format in listOf("png", "jpeg", "gif", "bmp")) {
++                val bytes = image(format)
++                server.enqueue(binary(bytes, mime))
++                val target = File(directory, "image.$format")
++                EhDownloader.downloadImage(server.url("/image.$format").toString(), target)
++                assertArrayEquals(bytes, target.readBytes())
++                assertNotNull(ImageIO.read(target))
++            }
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["", "application/octet-stream", "text/html", "application/xhtml+xml"])
++    fun `HTML never uses the image signature fallback or replaces a file`(mime: String) {
++        MockWebServer().use { server ->
++            server.start()
++            val target = File(directory, "existing.png").apply { writeBytes(image()) }
++            val original = target.readBytes()
++            for (body in listOf("<!doctype html><html><body>Please log in</body></html>", "", "GIF not an image")) {
++                server.enqueue(binary(body.toByteArray(), mime))
++                assertThrows(IOException::class.java) {
++                    EhDownloader.downloadImage(server.url("/image.png").toString(), target)
++                }
++                assertArrayEquals(original, target.readBytes())
++            }
++            assertEquals(listOf("existing.png"), directory.listFiles()!!.map { it.name })
++        }
++    }
++
++    @Test
++    fun `viewer and chapter downloads use real image bytes with binary MIME`() {
++        MockWebServer().use { server ->
++            server.start()
++            val bytes = image()
++            repeat(2) {
++                server.enqueue(MockResponse.Builder().body("<img id='img' src='/full.png'>").build())
++                server.enqueue(binary(bytes))
++            }
++            val viewer = server.url("/s/abc/123-1").toString()
++            assertArrayEquals(bytes, EhDownloader.fetchImageBytes(viewer))
++            val files = EhDownloader.downloadChapter(listOf(EhImageItem(viewer)), directory)
++            assertArrayEquals(bytes, files.single().readBytes())
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `cross origin viewer image strips explicit and interceptor credentials`(injectCredentials: Boolean) {
++        MockWebServer().use { viewer -> MockWebServer().use { images ->
++            viewer.start(); images.start()
++            val start = viewer.url("/s/abc/123-1").newBuilder().host("viewer.example").build()
++            val target = images.url("/full.png").newBuilder().host("images.example").build()
++            val bytes = image()
++            viewer.enqueue(MockResponse.Builder().body("<img id='img' src='$target'>").build())
++            images.enqueue(binary(bytes))
++            assertArrayEquals(bytes, EhDownloader.fetchImageBytes(start.toString(), credentials, transport(injectCredentials)))
++            assertCredentials(viewer.takeRequest(), present = true)
++            assertCredentials(images.takeRequest(), present = false)
++        } }
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["host", "port"])
++    fun `redirects of viewer image and direct download strip credentials on each origin change`(change: String) {
++        for (stage in listOf("viewer", "image", "direct")) {
++            MockWebServer().use { source -> MockWebServer().use { destination ->
++                source.start(); destination.start()
++                val start = source.url(if (stage == "direct") "/image.png" else "/s/abc/123-1")
++                    .newBuilder().host("viewer.example").build()
++                val target = destination.url(if (stage == "viewer") "/viewer" else "/final.png")
++                    .newBuilder().host(if (change == "port") "viewer.example" else "images.example").build()
++                if (stage == "image") source.enqueue(MockResponse.Builder().body("<img id='img' src='/redirect.png'>").build())
++                source.enqueue(MockResponse.Builder().code(302).addHeader("Location", target.toString()).build())
++                if (stage == "viewer") destination.enqueue(MockResponse.Builder().body("<img id='img' src='/final.png'>").build())
++                val bytes = image()
++                destination.enqueue(binary(bytes))
++                val file = File(directory, "$change-$stage.png")
++                EhDownloader.downloadImage(start.toString(), file, credentials, transport(injectCredentials = true))
++                assertArrayEquals(bytes, file.readBytes())
++                repeat(if (stage == "image") 2 else 1) { assertCredentials(source.takeRequest(), present = true) }
++                repeat(if (stage == "viewer") 2 else 1) { assertCredentials(destination.takeRequest(), present = false) }
++            } }
++        }
++    }
++
++    @Test
++    fun `same origin image and redirect preserve credentials and normal headers`() {
++        MockWebServer().use { server ->
++            server.start()
++            val start = server.url("/s/abc/123-1").newBuilder().host("viewer.example").build()
++            server.enqueue(MockResponse.Builder().body("<img id='img' src='/redirect.png'>").build())
++            server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "/final.png").build())
++            val bytes = image()
++            server.enqueue(binary(bytes))
++            assertArrayEquals(bytes, EhDownloader.fetchImageBytes(start.toString(), credentials, transport()))
++            repeat(3) { assertCredentials(server.takeRequest(), present = true) }
++        }
++    }
++}
+diff --git a/src/test/kotlin/com/ehapi/EhRegressionTest.kt b/src/test/kotlin/com/ehapi/EhRegressionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8c1fbd2029ac947aa9aa1a9bddbf403ce9c5842
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/EhRegressionTest.kt
+@@ -0,0 +1,145 @@
++package com.ehapi
++
++import com.ehapi.parser.EhParser
++import mockwebserver3.MockResponse
++import mockwebserver3.MockWebServer
++import okhttp3.Interceptor
++import okhttp3.OkHttpClient
++import org.junit.jupiter.api.Assertions.*
++import org.junit.jupiter.api.Test
++
++class EhRegressionTest {
++    private fun directClient(server: MockWebServer, cookie: String? = null): EhClient {
++        val transport = OkHttpClient.Builder().addInterceptor(Interceptor { chain ->
++            chain.proceed(chain.request().newBuilder().url(
++                server.url(chain.request().url.encodedPath + (chain.request().url.encodedQuery?.let { "?$it" } ?: "")),
++            ).build())
++        }).build()
++        return EhClient(EhConfig(cookie = cookie), transport)
++    }
++
++    @Test
++    fun `extended mode and cursor next link are parsed`() {
++        val result = EhParser.parseGalleryList("""
++            <table class="itg glte"><tr><td class="gl2e"><a href="/g/123/abcdef/"><div class="glink">Title</div></a></td>
++            <td class="gl1e"><img data-src="https://ehgt.org/cover.jpg"></td></tr></table>
++            <a id="dnext" href="/?next=123">Next</a>
++        """)
++        assertEquals("123_abcdef", result.results.single().comicId)
++        assertEquals("https://ehgt.org/cover.jpg", result.results.single().coverUrl)
++        assertTrue(result.isHasMore)
++    }
++
++    @Test
++    fun `direct search follows cursor instead of obsolete page parameter`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("<a id='dnext' href='/?next=123&amp;f_search=test'>Next</a>").build())
++            server.enqueue(MockResponse.Builder().body("<p>No hits</p>").build())
++            val client = directClient(server)
++            assertTrue(client.searchComics("test", 1).getOrThrow().isHasMore)
++            assertFalse(client.searchComics("test", 2).getOrThrow().isHasMore)
++            server.takeRequest()
++            val next = server.takeRequest().url
++            assertEquals("123", next.queryParameter("next"))
++            assertNull(next.queryParameter("page"))
++        }
++    }
++
++    @Test
++    fun `virtual chapter selects twenty pages from forty thumbnails`() {
++        MockWebServer().use { server ->
++            server.start()
++            val previews = (1..40).joinToString("") { "<a href='https://e-hentai.org/s/abc/123-$it'><img src='thumb.jpg'></a>" }
++            server.enqueue(MockResponse.Builder().body("<div id='gdt'>$previews</div>").build())
++            val images = directClient(server).getComicImages("123_abcdef", 2).getOrThrow().images
++            assertEquals(20, images.size)
++            assertTrue(images.first().url.endsWith("-21"))
++            assertTrue(images.last().url.endsWith("-40"))
++            assertEquals("0", server.takeRequest().url.queryParameter("p"))
++        }
++    }
++
++    @Test
++    fun `short gallery does not request nonexistent preview pages`() {
++        MockWebServer().use { server ->
++            server.start()
++            val previews = (1..5).joinToString("") { "<a href='https://e-hentai.org/s/abc/123-$it'></a>" }
++            server.enqueue(MockResponse.Builder().body("""
++                <div id='gdd'><table><tr><td class='gdt1'>Length:</td><td class='gdt2'>5 pages</td></tr></table></div>
++                <div id='gdt'>$previews</div>
++            """).build())
++            assertEquals(5, directClient(server).getComicImages("123_abcdef", 1).getOrThrow().images.size)
++            assertEquals(1, server.requestCount)
++        }
++    }
++
++    @Test
++    fun `metadata item errors do not become empty galleries`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("""{"gmetadata":[{"gid":123,"error":"Key missing"}]}""").build())
++            val client = EhClient(EhConfig(officialApiUrl = server.url("/api.php").toString()))
++            assertTrue(client.getGalleryMetadata(123, "abcdef").isFailure)
++        }
++    }
++
++    @Test
++    fun `lookalike host is not an official site`() {
++        assertFalse(EhConfig(baseUrl = "https://e-hentai.org.example.com").isDirectSite())
++        assertTrue(EhConfig(baseUrl = "https://exhentai.org/").isDirectSite())
++    }
++
++    @Test
++    fun `account cookies are not sent to image hosts`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("<img id='img' src='https://example.com/image.jpg'>").build())
++            val client = directClient(server, "ipb_member_id=123; ipb_pass_hash=secret")
++            assertTrue(client.resolveViewerImage(server.url("/viewer").toString()).isSuccess)
++            assertNull(server.takeRequest().headers["Cookie"])
++        }
++    }
++
++    @Test
++    fun `configured credentials override inherited cookie jar`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("<p>No hits</p>").build())
++            val inheritedJar = object : okhttp3.CookieJar {
++                override fun saveFromResponse(url: okhttp3.HttpUrl, cookies: List<okhttp3.Cookie>) {}
++                override fun loadForRequest(url: okhttp3.HttpUrl) = listOf(
++                    okhttp3.Cookie.Builder().name("ipb_member_id").value("old").domain(url.host).build(),
++                )
++            }
++            val transport = OkHttpClient.Builder()
++                .dns { listOf(java.net.InetAddress.getByName("127.0.0.1")) }
++                .cookieJar(inheritedJar)
++                .build()
++            val client = EhClient(EhConfig(
++                baseUrl = "http://e-hentai.org:${server.port}/",
++                cookie = "ipb_member_id=123; ipb_pass_hash=secret",
++            ), transport)
++            assertTrue(client.searchComics().isSuccess)
++            val cookie = server.takeRequest().headers["Cookie"].orEmpty()
++            assertTrue(cookie.contains("ipb_member_id=123"))
++            assertFalse(cookie.contains("ipb_member_id=old"))
++        }
++    }
++
++    @Test
++    fun `ex galleries use ex metadata endpoint`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(MockResponse.Builder().body("""{"gmetadata":[{"gid":123,"token":"abcdef"}]}""").build())
++            var requestedHost: String? = null
++            val transport = OkHttpClient.Builder().addInterceptor { chain ->
++                requestedHost = chain.request().url.host
++                chain.proceed(chain.request().newBuilder().url(server.url("/api.php")).build())
++            }.build()
++            val client = EhClient(EhConfig(baseUrl = "https://exhentai.org/", cookie = "igneous=valid"), transport)
++            assertTrue(client.getGalleryMetadata(123, "abcdef").isSuccess)
++            assertEquals("exhentai.org", requestedHost)
++        }
++    }
++}
+diff --git a/src/test/kotlin/com/ehapi/parser/EhParserDebugTest.kt b/src/test/kotlin/com/ehapi/parser/EhParserDebugTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6812e18f1542145fb7382bb1e4ad13b4d8ee7de3
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/parser/EhParserDebugTest.kt
+@@ -0,0 +1,21 @@
++package com.ehapi.parser
++
++import org.junit.jupiter.api.Assertions.assertFalse
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.jupiter.api.Test
++import java.io.File
++
++class EhParserDebugTest {
++    @Test
++    fun testParseListThumbnails() {
++        val file = File("ehentai_sample.html")
++        if (!file.exists()) return
++        val html = file.readText(Charsets.UTF_8)
++        val res = EhParser.parseGalleryList(html, 1)
++        assertTrue(res.results.isNotEmpty(), "Results should not be empty")
++        for ((idx, item) in res.results.withIndex()) {
++            assertFalse(item.coverUrl.isNullOrBlank(), "Item #$idx coverUrl should not be blank")
++            assertTrue(item.coverUrl.startsWith("http"), "Item #$idx coverUrl should start with http: ${item.coverUrl}")
++        }
++    }
++}
+diff --git a/tests/OfflineKotlinLauncher.java b/tests/OfflineKotlinLauncher.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ef241fc38a643676b98b0b2ece8d8e72b353a4e
+--- /dev/null
++++ b/tests/OfflineKotlinLauncher.java
+@@ -0,0 +1,37 @@
++import java.io.PrintWriter;
++import java.nio.file.Path;
++import org.junit.platform.engine.discovery.DiscoverySelectors;
++import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
++import org.junit.platform.launcher.core.LauncherFactory;
++import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
++
++/** Real JUnit discovery, lifecycle and parameterized invocations; no reflection substitute. */
++public final class OfflineKotlinLauncher {
++    @SuppressWarnings("removal")
++    public static void main(String[] args) {
++        // Fail closed: HTTP tests must use loopback or an in-memory interceptor.
++        System.setSecurityManager(new SecurityManager() {
++            @Override public void checkPermission(java.security.Permission permission) {}
++            @Override public void checkConnect(String host, int port) {
++                if (!host.equals("127.0.0.1") && !host.equals("localhost") &&
++                    !host.equals("::1") && !host.equals("0:0:0:0:0:0:0:1")) {
++                    throw new SecurityException("Offline tests forbid external connections: " + host + ":" + port);
++                }
++            }
++        });
++        var request = LauncherDiscoveryRequestBuilder.request()
++            .selectors(DiscoverySelectors.selectClasspathRoots(java.util.Set.of(Path.of(args[0]))))
++            .configurationParameter("junit.jupiter.execution.timeout.default", "20 s")
++            .configurationParameter("junit.jupiter.execution.timeout.thread.mode.default", "separate_thread")
++            .build();
++        var summary = new SummaryGeneratingListener();
++        var launcher = LauncherFactory.create();
++        launcher.registerTestExecutionListeners(summary);
++        launcher.execute(request);
++        var result = summary.getSummary();
++        var output = new PrintWriter(System.out, true);
++        result.printTo(output);
++        result.printFailuresTo(output);
++        System.exit(result.getTotalFailureCount() == 0 && result.getTestsFoundCount() > 0 ? 0 : 1);
++    }
++}
+diff --git a/tests/README.md b/tests/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c11f01c0f058efc3e8858921476eb56bd23f11b1
+--- /dev/null
++++ b/tests/README.md
+@@ -0,0 +1,55 @@
++# 离线回归测试
++
++## Kotlin / Java（不运行 Gradle）
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-offline-kotlin.ps1
++```
++
++需要 JDK 17（默认 `JAVA_HOME`，可传 `-JdkHome`）。脚本仅查找本地 Gradle/Maven 缓存，不下载、不调用 Gradle，不使用现有 build 类文件。先用 javac 和缓存 Kotlin 2.2.21 编译全部生产源码，再编译全部 Kotlin/Java 测试，最后通过真实 JUnit Platform 1.10.2 / Jupiter 5.10.2 发现并运行全部测试（含参数化测试）。`OfflineKotlinLauncher.java` 使用 JDK 17 网络权限检查，拒绝非 loopback 连接；测试允许 MockWebServer 与内存拦截器，不允许访问线上。
++
++每次输出到新的 `build/offline-kotlin/<时间戳>/`，包含独立 main/test 类目录、依赖路径和各阶段日志。可用 `-OutputDirectory` 指定尚不存在的目录。编译错误、缺失依赖、JUnit 失败或发现零项测试均返回非 0；不会静默跳过缺失依赖。
++
++缓存依赖版本见脚本中的 `Jar` 清单。额外缓存可这样指定（不会下载）：
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-offline-kotlin.ps1 -CacheRoots C:/path/to/existing-jars
++```
++
++当前机器完整复跑命令（在 PowerShell 中执行）：
++
++```powershell
++& tests/run-offline-kotlin.ps1 -CacheRoots @("$env:USERPROFILE/.gradle/caches/modules-2/files-2.1", "$env:USERPROFILE/.m2/repository", "$env:LOCALAPPDATA/Temp/opencode")
++```
++
++最后一个目录提供主任务取得的真实 `mockwebserver3-5.3.2.jar`，其余依赖使用本机缓存，包括 JUnit 5.10.2。实际运行结果：全部生产及测试 Java/Kotlin 源码编译通过；JUnit 发现并执行 64 项，64 成功、0 失败、0 跳过、0 中止，退出码 0。独立输出目录为 `build/offline-kotlin/20261204-145751-823/`。早先缺失 MockWebServer 的尝试退出 1；上述完整复跑已解除该阻塞。脚本自身仍不执行下载。
++
++## Python
++
++在 PowerShell 中，工作目录设为 `F:/projects/Java/Ehentai-api-Java`，执行原验证命令：
++
++```powershell
++uv run --offline --no-project --with requests --with flask --with beautifulsoup4 --with pillow --with cachetools python -m unittest discover -s tests -v
++```
++
++验证结果为 25 项通过。无需 `py`、Gradle 或 Kotlin 编译。
++
++本机 uv 管理的基础 Python 路径：
++
++```text
++C:\Users\QiuNan\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe
++```
++
++uv 为 `--with` 依赖使用独立环境。复核上述命令所选解释器得到 Python 3.11.13，实际可执行路径为：
++
++```text
++C:\Users\QiuNan\AppData\Local\uv\cache\builds-v0\.tmpHkGqJf\Scripts\python.exe
++```
++
++此缓存路径可能被 uv 清理或重建，推荐使用上面的 `uv run` 命令。可查询当前实际路径：
++
++```powershell
++uv run --offline --no-project --with requests --with flask --with beautifulsoup4 --with pillow --with cachetools python -c "import sys; print(sys.executable); print(sys.version)"
++```
++
++依赖为真实的 `requests`、`flask`、`beautifulsoup4`、`pillow`、`cachetools`，本机已缓存；`--offline` 不下载依赖。没有为兼容环境 mock 这些包。测试使用标准库 `unittest.mock` 替代网络入口：画廊测试提供合成 HTML/列表响应；代理测试通过自定义 requests adapter 返回合成响应，并检查真实 PreparedRequest 的请求头。Flask 路由使用测试客户端，不启动服务器，不访问线上账号或接口。
+diff --git a/tests/run-offline-kotlin.ps1 b/tests/run-offline-kotlin.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..feb3e2c9ad2d6c338a0cafd072db25cce9b1e105
+--- /dev/null
++++ b/tests/run-offline-kotlin.ps1
+@@ -0,0 +1,79 @@
++param(
++    [string[]] $CacheRoots = @("$env:USERPROFILE/.gradle/caches/modules-2/files-2.1", "$env:USERPROFILE/.m2/repository"),
++    [string] $JdkHome = $env:JAVA_HOME,
++    [string] $OutputDirectory = "",
++    [string] $KotlinVersion = '2.2.21'
++)
++$ErrorActionPreference = 'Stop'
++try {
++    $root = Split-Path $PSScriptRoot -Parent
++    if (!$OutputDirectory) {
++        $OutputDirectory = Join-Path $root ("build/offline-kotlin/" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
++    }
++    if (Test-Path $OutputDirectory) { throw "Output directory must be new: $OutputDirectory" }
++    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
++    $out = (Resolve-Path $OutputDirectory).Path
++    $java = Join-Path $JdkHome 'bin/java.exe'
++    $javac = Join-Path $JdkHome 'bin/javac.exe'
++    if (!(Test-Path $java) -or !(Test-Path $javac)) { throw 'Set -JdkHome to a JDK 17 installation.' }
++    $ErrorActionPreference = 'Continue'
++    $version = (& $java -version 2>&1 | Out-String)
++    $ErrorActionPreference = 'Stop'
++    if ($version -notmatch 'version "17[.]') { throw "Offline network guard requires JDK 17: $version" }
++    $jars = @($CacheRoots | ForEach-Object {
++        if (Test-Path $_) { Get-ChildItem $_ -Recurse -Filter *.jar -File }
++    })
++    function Jar([string] $artifact, [string] $version) {
++        $match = $jars | Where-Object { $_.Name -eq "$artifact-$version.jar" } | Select-Object -First 1
++        if (!$match) { throw "Missing cached dependency $artifact-$version.jar. Add its existing cache with -CacheRoots; no downloads are performed." }
++        return $match.FullName
++    }
++    function Run([string] $exe, [string[]] $arguments, [string] $log) {
++        $ErrorActionPreference = 'Continue'
++        & $exe @arguments 2>&1 | Tee-Object -FilePath (Join-Path $out $log) | ForEach-Object { Write-Host $_ }
++        $ErrorActionPreference = 'Stop'
++        if ($LASTEXITCODE -ne 0) { throw "$exe failed with exit code $LASTEXITCODE; see $out/$log" }
++    }
++    $compiler = @(
++        (Jar 'kotlin-compiler-embeddable' $KotlinVersion), (Jar 'kotlin-stdlib' $KotlinVersion),
++        (Jar 'kotlin-script-runtime' $KotlinVersion), (Jar 'kotlin-reflect' $KotlinVersion),
++        (Jar 'kotlinx-coroutines-core-jvm' '1.8.0'), (Jar 'annotations' '23.0.0')
++    )
++    $deps = @(
++        (Jar 'kotlin-stdlib' $KotlinVersion), (Jar 'annotations' '23.0.0'),
++        (Jar 'okhttp-jvm' '5.3.2'), (Jar 'logging-interceptor' '5.3.2'),
++        (Jar 'okio-jvm' '3.16.4'), (Jar 'gson' '2.10.1'), (Jar 'jsoup' '1.18.3')
++    )
++    $deps | Set-Content (Join-Path $out 'dependencies.txt')
++    $main = Join-Path $out 'main'
++    $test = Join-Path $out 'test'
++    New-Item -ItemType Directory -Path $main,$test | Out-Null
++    $cp = $deps -join ';'
++    $javaMain = @(Get-ChildItem "$root/src/main/java" -Recurse -Filter *.java | ForEach-Object FullName)
++    Run $javac (@('--release','17','-encoding','UTF-8','-cp',$cp,'-d',$main) + $javaMain) 'compile-java-main.log'
++    $kotlinMain = @(Get-ChildItem "$root/src/main/kotlin" -Recurse -Filter *.kt | ForEach-Object FullName)
++    $kotlinc = @('-cp',($compiler -join ';'),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xjvm-default=all')
++    Run $java ($kotlinc + @('-classpath',"$main;$cp",'-d',$main) + $kotlinMain) 'compile-kotlin-main.log'
++    Write-Host 'Production Java and Kotlin compilation passed.'
++    $deps += @(
++        (Jar 'mockwebserver3' '5.3.2'),
++        (Jar 'junit-jupiter-api' '5.10.2'), (Jar 'junit-jupiter-engine' '5.10.2'), (Jar 'junit-jupiter-params' '5.10.2'),
++        (Jar 'junit-platform-commons' '1.10.2'), (Jar 'junit-platform-engine' '1.10.2'), (Jar 'junit-platform-launcher' '1.10.2'),
++        (Jar 'opentest4j' '1.3.0'), (Jar 'apiguardian-api' '1.1.2')
++    )
++    $deps | Set-Content (Join-Path $out 'dependencies.txt')
++    $cp = $deps -join ';'
++    $kotlinTests = @(Get-ChildItem "$root/src/test/kotlin" -Recurse -Filter *.kt | ForEach-Object FullName)
++    Run $java ($kotlinc + @("-Xfriend-paths=$main",'-classpath',"$main;$cp",'-d',$test) + $kotlinTests) 'compile-kotlin-test.log'
++    $javaTests = @(Get-ChildItem "$root/src/test/java" -Recurse -Filter *.java | ForEach-Object FullName)
++    Run $javac (@('--release','17','-encoding','UTF-8','-cp',"$test;$main;$cp",'-d',$test) + $javaTests + @("$PSScriptRoot/OfflineKotlinLauncher.java")) 'compile-java-test.log'
++    Push-Location $root
++    try { Run $java @('-Djava.security.manager=allow','-Djava.awt.headless=true','-cp',"$test;$main;$cp",'OfflineKotlinLauncher',$test) 'junit.log' }
++    finally { Pop-Location }
++    Write-Host "Offline compilation and JUnit succeeded. Output: $out"
++    exit 0
++} catch {
++    if ($out) { $_ | Out-String | Set-Content (Join-Path $out 'failure.log') }
++    Write-Error $_ -ErrorAction Continue
++    exit 1
++}
+diff --git a/tests/test_gallery_regressions.py b/tests/test_gallery_regressions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..39afd9a3dc2a2fd258e2a68664d12065e7a2573b
+--- /dev/null
++++ b/tests/test_gallery_regressions.py
+@@ -0,0 +1,279 @@
++"""Synthetic HTML and Flask requests only; no live accounts or network calls."""
++import html
++import unittest
++from concurrent.futures import ThreadPoolExecutor
++from threading import Event
++from unittest.mock import patch
++from urllib.parse import parse_qs, urlsplit
++
++import index as api
++
++
++def preview_html(start, count, total):
++    links = ''.join(
++        f'<a href="https://e-hentai.org/s/abc/1-{number}"><div style="width:10px;height:20px;'
++        f'background:transparent url(https://s.ehgt.org/thumb.jpg?a=1&amp;b=2) 0px -20px"></div></a>'
++        for number in range(start, start + count)
++    )
++    return f'<h1 id="gn">Synthetic gallery</h1><div id="gdt">{links}</div><div id="gdd"><table><tr><td class="gdt1">Length:</td><td class="gdt2">{total} pages</td></tr></table></div>'
++
++
++class GalleryRegressionTests(unittest.TestCase):
++    def setUp(self):
++        api.gallery_cache.clear()
++        api.list_cache.clear()
++        api.pagination_cache.clear()
++        self.builder = api.EhUrlBuilder()
++
++    def test_eh07_actual_preview_size_maps_second_chapter(self):
++        seen = []
++
++        def fetch(url, headers):
++            seen.append(url)
++            if '/g/' in url:
++                page = int(parse_qs(urlsplit(url).query).get('p', ['0'])[0])
++                return preview_html(page * 40 + 1, 40, 80)
++            number = url.rsplit('-', 1)[-1]
++            return f'<div id="i3"><img src="https://s.ehgt.org/{number}.jpg"></div>'
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch):
++            images = api.get_virtual_chapter_images_data(1, 'abc', 2, (), self.builder)
++        actual = [parse_qs(urlsplit(image['image_jpg']).query)['url'][0] for image in images]
++        self.assertEqual([f'https://s.ehgt.org/{n}.jpg' for n in range(21, 41)], actual)
++        self.assertFalse(any('p=1' in url for url in seen))
++
++    def test_eh07_cross_preview_boundaries_and_final_short_chapter(self):
++        for size, total, chapter in ((20, 43, 3), (30, 75, 2), (40, 87, 5), (80, 100, 5), (5, 5, 1)):
++            with self.subTest(size=size, total=total, chapter=chapter):
++                api.gallery_cache.clear()
++
++                def fetch(url, headers):
++                    if '/g/' in url:
++                        page = int(parse_qs(urlsplit(url).query).get('p', ['0'])[0])
++                        return preview_html(page * size + 1, min(size, total - page * size), total)
++                    number = url.rsplit('-', 1)[-1]
++                    return f'<div id="i3"><img src="https://s.ehgt.org/{number}.jpg"></div>'
++
++                with patch.object(api, 'fetch_page_for_request', side_effect=fetch):
++                    images = api.get_virtual_chapter_images_data(1, 'abc', chapter, (), self.builder)
++                actual = [parse_qs(urlsplit(image['image_jpg']).query)['url'][0] for image in images]
++                start = (chapter - 1) * api.VIRTUAL_CHAPTER_SIZE + 1
++                self.assertEqual([f'https://s.ehgt.org/{n}.jpg' for n in range(start, min(start + 20, total + 1))], actual)
++
++    def test_eh08_viewer_failure_cannot_return_partial_success(self):
++        def fetch(url, headers):
++            if '/g/' in url:
++                return preview_html(1, 2, 2)
++            return '<div id="i3"><img src="https://s.ehgt.org/1.jpg"></div>' if url.endswith('-1') else None
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch):
++            self.assertIsNone(api.get_gallery_images_data(1, 'abc', 0, (), self.builder))
++
++    def test_eh08_failed_result_is_retryable_and_photo_route_fails(self):
++        broken = True
++
++        def fetch(url, headers):
++            if '/g/' in url:
++                return preview_html(1, 2, 2)
++            if broken and url.endswith('-2'):
++                return '<html>synthetic verification page</html>'
++            return '<div id="i3"><img src="https://s.ehgt.org/image.jpg"></div>'
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch), api.app.test_client() as client:
++            self.assertEqual(500, client.get('/photo/1_abc/1').status_code)
++            broken = False
++            response = client.get('/photo/1_abc/1')
++            self.assertEqual(200, response.status_code)
++            self.assertEqual(2, len(response.get_json()['images']))
++
++    def test_eh08_missing_preview_and_truncated_nonfinal_page_fail(self):
++        malformed = preview_html(1, 2, 2).replace('width:10px', 'invalid:10px', 1)
++        with patch.object(api, 'fetch_page_for_request', return_value=malformed):
++            self.assertIsNone(api.get_gallery_images_data(1, 'abc', 0, (), self.builder))
++
++        def fetch(url, headers):
++            page = int(parse_qs(urlsplit(url).query).get('p', ['0'])[0])
++            return preview_html(1, 40, 80) if page == 0 else preview_html(41, 5, 80)
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch):
++            self.assertIsNone(api.get_virtual_chapter_images_data(1, 'abc', 3, (), self.builder))
++
++    def test_eh08_summary_detects_missing_trailing_preview(self):
++        truncated = preview_html(1, 19, 80) + '<p class="gpc">Showing 1 - 40 of 80 images</p>'
++        with patch.object(api, 'fetch_page_for_request', return_value=truncated):
++            self.assertIsNone(api.get_virtual_chapter_images_data(1, 'abc', 1, (), self.builder))
++
++    def test_eh09_nested_image_and_thumbnail_urls_round_trip(self):
++        original = 'https://s.ehgt.org/image.jpg?a=1&b=%26#part'
++
++        def fetch(url, headers):
++            if '/g/' in url:
++                return preview_html(1, 1, 1)
++            return f'<div id="i3"><img src="{html.escape(original, quote=True)}"></div>'
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch):
++            image = api.get_gallery_images_data(1, 'abc', 0, (), self.builder)[0]
++        self.assertEqual(original, parse_qs(urlsplit(image['image_jpg']).query)['url'][0])
++        thumbnail = parse_qs(urlsplit(image['thumbnail_jpg']).query)
++        self.assertEqual('https://s.ehgt.org/thumb.jpg?a=1&b=2', thumbnail['url'][0])
++        self.assertEqual(['20'], thumbnail['crop_h'])
++
++    def test_eh09_all_cover_routes_encode_nested_url(self):
++        original = 'https://s.ehgt.org/cover.jpg?a=1&signature=%26#fragment'
++        listing = {'galleries': [{'gid': 1, 'token': 'abc', 'thumbnail': original}], 'pagination': {}}
++        detail = {'title': 'synthetic', 'pages': 1, 'thumbnail': original}
++        with patch.object(api, 'get_gallery_list_data', return_value=listing), patch.object(api, 'get_gallery_detail_data', return_value=detail), api.app.test_client() as client:
++            covers = (
++                client.get('/').get_json()['galleries'][0]['thumbnail_proxy'],
++                client.get('/search?q=test').get_json()['results'][0]['cover_url'],
++                client.get('/comic/1_abc').get_json()['cover'],
++            )
++        for cover in covers:
++            self.assertEqual(original, parse_qs(urlsplit(cover).query)['url'][0])
++
++    def test_eh09_img_preview_without_sprite_crop(self):
++        preview = '<div id="gdt"><a href="/s/abc/1-1"><img src="//s.ehgt.org/thumb.jpg?a=1&amp;b=2"></a></div>'
++        with patch.object(api, 'fetch_page_for_request', side_effect=[preview, '<div id="i3"><img src="https://s.ehgt.org/1.jpg"></div>']):
++            image = api.get_gallery_images_data(1, 'abc', 0, (), self.builder)[0]
++        query = parse_qs(urlsplit(image['thumbnail_jpg']).query)
++        self.assertEqual(['https://s.ehgt.org/thumb.jpg?a=1&b=2'], query['url'])
++        self.assertNotIn('crop_x', query)
++
++    def test_eh10_account_cursor_isolation(self):
++        seen = []
++
++        def listing(url, headers, **kwargs):
++            account = dict(headers).get('Cookie', '')
++            seen.append((account, parse_qs(urlsplit(url).query).get('next', [None])[0]))
++            return {'galleries': [], 'pagination': {'next_id': '100' if account == 'account=A' else '200'}}
++
++        with patch.object(api, 'get_gallery_list_data', side_effect=listing), api.app.test_client(use_cookies=False) as client:
++            self.assertEqual(200, client.get('/search?q=test&page=1', headers={'Cookie': 'account=A'}).status_code)
++            self.assertEqual(200, client.get('/search?q=test&page=2', headers={'Cookie': 'account=B'}).status_code)
++        self.assertEqual([('account=A', None), ('account=B', None), ('account=B', '200')], seen)
++
++    def test_eh10_site_and_filter_cursor_isolation(self):
++        seen = []
++        current_builder = self.builder
++
++        def context():
++            return {'Cookie': 'synthetic=same'}, current_builder, 400, 50
++
++        def listing(url, headers, **kwargs):
++            parsed = urlsplit(url)
++            query = parse_qs(parsed.query)
++            seen.append((parsed.hostname, query.get('f_search', [None])[0], query.get('next', [None])[0]))
++            return {'galleries': [], 'pagination': {'next_id': '100' if parsed.hostname == 'e-hentai.org' else '200'}}
++
++        with patch.object(api, 'get_request_context', side_effect=context), patch.object(api, 'get_gallery_list_data', side_effect=listing), api.app.test_client() as client:
++            self.assertEqual(200, client.get('/search?page=1').status_code)
++            self.assertEqual(200, client.get('/search?q=all&page=2').status_code)
++            current_builder = api.EhUrlBuilder(use_exhentai=True)
++            self.assertEqual(200, client.get('/search?page=2').status_code)
++        self.assertEqual([
++            ('e-hentai.org', None, None),
++            ('e-hentai.org', 'all', None), ('e-hentai.org', 'all', '100'),
++            ('exhentai.org', None, None), ('exhentai.org', None, '200'),
++        ], seen)
++
++    def test_eh10_refresh_invalidates_descendant_cursors(self):
++        seen = []
++        refreshed = False
++
++        def listing(url, headers, **kwargs):
++            cursor = parse_qs(urlsplit(url).query).get('next', [None])[0]
++            seen.append(cursor)
++            next_id = {None: '100', '100': '200', '200': '300'}[cursor] if refreshed else {None: '10', '10': '20', '20': '30'}[cursor]
++            return {'galleries': [], 'pagination': {'next_id': next_id}}
++
++        with patch.object(api, 'get_gallery_list_data', side_effect=listing), api.app.test_client() as client:
++            for page in (1, 2, 3):
++                self.assertEqual(200, client.get(f'/search?q=test&page={page}').status_code)
++            refreshed = True
++            self.assertEqual(200, client.get('/search?q=test&page=1').status_code)
++            self.assertEqual(200, client.get('/search?q=test&page=3').status_code)
++        self.assertEqual([None, '10', '20', None, '100', '200'], seen)
++
++    def test_eh10_refresh_fetches_new_first_page(self):
++        def parsed(body):
++            return {'galleries': [], 'pagination': {'next_id': body}}
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=['10', '100']) as fetch, patch.object(api.EhParser, 'parse_gallery_list', side_effect=parsed), api.app.test_client() as client:
++            self.assertEqual(200, client.get('/search?q=test').status_code)
++            self.assertEqual(200, client.get('/search?q=test').status_code)
++            self.assertEqual(2, fetch.call_count)
++        self.assertEqual([{1: '100'}], [value['cursors'] for value in api.pagination_cache.values()])
++
++    def test_eh10_refresh_with_same_first_cursor_does_not_reuse_old_lists(self):
++        refreshed = False
++        seen = []
++
++        def fetch(url, headers):
++            cursor = parse_qs(urlsplit(url).query).get('next', [None])[0]
++            seen.append(cursor)
++            if cursor is None:
++                return '10'
++            if cursor == '10':
++                return '200' if refreshed else '20'
++            return '300'
++
++        def parsed(body):
++            return {'galleries': [], 'pagination': {'next_id': body}}
++
++        with patch.object(api, 'fetch_page_for_request', side_effect=fetch), patch.object(api.EhParser, 'parse_gallery_list', side_effect=parsed), api.app.test_client() as client:
++            self.assertEqual(200, client.get('/search?q=test&page=1').status_code)
++            self.assertEqual(200, client.get('/search?q=test&page=2').status_code)
++            refreshed = True
++            self.assertEqual(200, client.get('/search?q=test&page=1').status_code)
++            self.assertEqual(200, client.get('/search?q=test&page=3').status_code)
++        self.assertEqual([None, '10', None, '10', '200'], seen)
++
++    def test_eh10_late_response_cannot_restore_old_generation(self):
++        started, release = Event(), Event()
++        refreshed = False
++        seen = []
++
++        def listing(url, headers, **kwargs):
++            cursor = parse_qs(urlsplit(url).query).get('next', [None])[0]
++            seen.append(cursor)
++            if cursor == '10':
++                started.set()
++                self.assertTrue(release.wait(5))
++                next_id = '20'
++            elif cursor is None:
++                next_id = '100' if refreshed else '10'
++            else:
++                next_id = {'100': '200', '200': '300'}[cursor]
++            return {'galleries': [], 'pagination': {'next_id': next_id}}
++
++        def request_page(page):
++            with api.app.test_client() as client:
++                return client.get(f'/search?q=test&page={page}').status_code
++
++        with patch.object(api, 'get_gallery_list_data', side_effect=listing), ThreadPoolExecutor(max_workers=1) as executor:
++            self.assertEqual(200, request_page(1))
++            pending = executor.submit(request_page, 2)
++            try:
++                self.assertTrue(started.wait(5))
++                refreshed = True
++                self.assertEqual(200, request_page(1))
++            finally:
++                release.set()
++            self.assertEqual(200, pending.result(timeout=5))
++            self.assertEqual(200, request_page(3))
++        self.assertEqual([None, '10', None, '100', '200'], seen)
++
++    def test_eh11_literal_percent_keyword_is_not_decoded_again(self):
++        seen = []
++
++        def listing(url, headers, **kwargs):
++            seen.append(parse_qs(urlsplit(url).query)['f_search'][0])
++            return {'galleries': [], 'pagination': {}}
++
++        with patch.object(api, 'get_gallery_list_data', side_effect=listing), api.app.test_client() as client:
++            self.assertEqual(200, client.get('/search', query_string={'q': 'literal%2541%41+中文'}).status_code)
++        self.assertEqual(['literal%2541%41+中文'], seen)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_image_proxy.py b/tests/test_image_proxy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a157c52b7d1698f1ea1e95c4f133a3ea30e878d8
+--- /dev/null
++++ b/tests/test_image_proxy.py
+@@ -0,0 +1,121 @@
++"""Offline proxy policy tests; all credentials and HTTP responses are synthetic."""
++import unittest
++from unittest.mock import patch
++
++import requests
++from requests.adapters import BaseAdapter
++
++import index as api
++
++
++class RecordingAdapter(BaseAdapter):
++    def __init__(self, responses, seen):
++        self.responses = responses
++        self.seen = seen
++
++    def send(self, request, **kwargs):
++        self.seen.append(request)
++        status, headers, body = self.responses.pop(0)
++        response = requests.Response()
++        response.status_code = status
++        response.headers.update(headers)
++        response._content = body
++        response.url = request.url
++        response.request = request
++        return response
++
++    def close(self):
++        pass
++
++
++class ImageProxyTests(unittest.TestCase):
++    def run_fetch(self, url, responses, incoming=None):
++        seen = []
++        real_session = requests.Session
++
++        def session_factory():
++            session = real_session()
++            # Even hostile defaults must never survive into a CDN request.
++            session.headers['Cookie'] = 'default_secret=synthetic'
++            session.headers['Authorization'] = 'Bearer synthetic'
++            session.cookies.set('jar_secret', 'synthetic')
++            session.auth = ('synthetic', 'synthetic')
++            adapter = RecordingAdapter(responses, seen)
++            session.mount('https://', adapter)
++            session.mount('http://', adapter)
++            return session
++
++        with patch.object(api.requests, 'Session', session_factory):
++            result = api.fetch_image_proxy_bytes(url, incoming or {
++                'Cookie': 'ipb_pass_hash=synthetic', 'Authorization': 'Bearer synthetic',
++            })
++        return result, seen
++
++    def test_target_allowlist(self):
++        for url in ('https://attacker.test/a', 'https://ehgt.org.attacker.test/a',
++                    'https://127.0.0.1/a', 'file:///tmp/a', 'https://user@ehgt.org/a',
++                    'https://e-hentai.org:8443/a', 'https://ehgt.org/a\n'):
++            with self.subTest(url=url), self.assertRaises(ValueError):
++                api.validate_image_proxy_url(url)
++        for url in ('https://e-hentai.org/a', 'https://exhentai.org/a',
++                    'https://s.ehgt.org/a', 'http://node.hath.network:1234/a'):
++            api.validate_image_proxy_url(url)
++
++    def test_cdn_strips_headers_and_session_credentials(self):
++        result, seen = self.run_fetch('https://s.ehgt.org/a', [(200, {}, b'image')])
++        self.assertEqual(b'image', result)
++        self.assertNotIn('Cookie', seen[0].headers)
++        self.assertNotIn('Authorization', seen[0].headers)
++
++    def test_official_cookie_only_https(self):
++        for scheme in ('https', 'http'):
++            _, seen = self.run_fetch(f'{scheme}://e-hentai.org/a', [(200, {}, b'image')])
++            self.assertEqual(scheme == 'https', 'Cookie' in seen[0].headers)
++            self.assertNotIn('Authorization', seen[0].headers)
++
++    def test_cookie_removed_permanently_after_cross_origin_redirect(self):
++        _, seen = self.run_fetch('https://exhentai.org/a', [
++            (302, {'Location': '/b', 'Set-Cookie': 'redirect_secret=synthetic'}, b''),
++            (307, {'Location': 'https://s.ehgt.org/c'}, b''),
++            (301, {'Location': 'https://exhentai.org/d'}, b''),
++            (200, {}, b'image'),
++        ])
++        self.assertEqual([True, True, False, False], ['Cookie' in r.headers for r in seen])
++        self.assertTrue(all('Authorization' not in r.headers for r in seen))
++
++    def test_redirect_to_arbitrary_host_is_never_sent(self):
++        for source in ('https://s.ehgt.org/a', 'https://exhentai.org/a'):
++            with self.subTest(source=source), self.assertRaises(ValueError):
++                self.run_fetch(source, [
++                    (302, {'Location': 'https://attacker.test/a'}, b''),
++                ])
++
++    def test_https_downgrade_never_sends_cookie(self):
++        _, seen = self.run_fetch('https://exhentai.org/a', [
++            (302, {'Location': 'http://exhentai.org/b'}, b''),
++            (200, {}, b'image'),
++        ])
++        self.assertIn('Cookie', seen[0].headers)
++        self.assertNotIn('Cookie', seen[1].headers)
++
++    def test_cdn_redirect_to_official_never_adds_cookie(self):
++        _, seen = self.run_fetch('https://s.ehgt.org/a', [
++            (302, {'Location': 'https://exhentai.org/b'}, b''),
++            (200, {}, b'image'),
++        ])
++        self.assertTrue(all('Cookie' not in r.headers for r in seen))
++
++    def test_redirect_limit(self):
++        with self.assertRaises(requests.TooManyRedirects):
++            self.run_fetch('https://s.ehgt.org/a', [
++                (302, {'Location': '/a'}, b'')
++            ] * (api.IMAGE_PROXY_MAX_REDIRECTS + 1))
++
++    def test_route_rejects_disallowed_target(self):
++        with api.app.test_client() as client:
++            response = client.get('/image/proxy', query_string={'url': 'https://attacker.test/a'})
++            self.assertEqual(400, response.status_code)
++
++
++if __name__ == '__main__':
++    unittest.main()

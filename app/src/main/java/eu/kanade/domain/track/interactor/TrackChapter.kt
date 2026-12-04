@@ -37,10 +37,14 @@ class TrackChapter(
                 async {
                     runCatching {
                         try {
-                            val updatedTrack = service.refresh(track.toDbTrack())
+                            val refreshedTrack = service.refresh(track.toDbTrack())
                                 .toDomainTrack(idRequired = true)!!
-                                .copy(lastChapterRead = chapterNumber)
-                            service.update(updatedTrack.toDbTrack(), true)
+                            val updatedTrack = refreshedTrack.copy(
+                                lastChapterRead = maxOf(refreshedTrack.lastChapterRead, chapterNumber),
+                            )
+                            if (updatedTrack.lastChapterRead > refreshedTrack.lastChapterRead) {
+                                service.update(updatedTrack.toDbTrack(), true)
+                            }
                             insertTrack.await(updatedTrack)
                             delayedTrackingStore.remove(track.id)
                         } catch (e: Exception) {

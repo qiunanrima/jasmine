@@ -52,8 +52,21 @@ include(":source-api")
 include(":source-local")
 include(":telemetry")
 
-includeBuild("../PicACG-Api-Java")
-includeBuild("../JMComic-Api-Java")
-includeBuild("../CT-Api-Java")
-includeBuild("../Ehentai-api-Java")
-includeBuild("../FourKHD-Api-Java")
+// Keep local sibling builds, and allow CI to check out the same sources inside its workspace.
+val apiSourcesDir = file(providers.gradleProperty("apiSourcesDir").orElse("..").get())
+listOf("PicACG-Api-Java", "JMComic-Api-Java", "CT-Api-Java", "Ehentai-api-Java")
+    .forEach { name ->
+        val sourceDir = apiSourcesDir.resolve(name)
+        require(sourceDir.isDirectory) {
+            "Missing API source: $sourceDir. Check out $name under $apiSourcesDir " +
+                "or set -PapiSourcesDir=<directory containing the API repositories>."
+        }
+        includeBuild(sourceDir)
+    }
+
+// Local builds prefer the sibling project; CI's API directory contains only the
+// four published repositories, so it uses the reviewed in-repository snapshot.
+val fourKhdSources = apiSourcesDir.resolve("FourKHD-Api-Java")
+    .takeIf { it.isDirectory }
+    ?: file("api/FourKHD-Api-Java")
+includeBuild(fourKhdSources)

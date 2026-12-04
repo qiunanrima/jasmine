@@ -3,7 +3,6 @@ package eu.kanade.tachiyomi.data.backup.models
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.protobuf.ProtoNumber
 
-
 @Serializable
 class BackupExtensionStore(
     @ProtoNumber(1) var indexUrl: String,
@@ -15,4 +14,3 @@ class BackupExtensionStore(
     @ProtoNumber(7) var isLegacy: Boolean?,
     @ProtoNumber(8) var extensionListUrl: String?,
 )
-

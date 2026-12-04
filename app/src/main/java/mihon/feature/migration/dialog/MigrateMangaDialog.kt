@@ -30,11 +30,14 @@ import eu.kanade.domain.manga.model.hasCustomCover
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
 import mihon.domain.migration.models.MigrationFlag
 import mihon.domain.migration.usecases.MigrateMangaUseCase
+import mihon.domain.migration.usecases.MigrationSession
 import mihon.feature.common.utils.getLabel
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withUIContext
@@ -79,6 +82,15 @@ internal fun Screen.MigrateMangaDialog(
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
             ) {
+                state.error?.let {
+                    Text(
+                        text = it.message ?: stringResource(MR.strings.unknown_error),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (state.cleanupPending) {
+                    Text("Migration completed. Retry removes original downloads only.")
+                }
                 state.applicableFlags.fastForEach { flag ->
                     LabeledCheckbox(
                         label = stringResource(flag.getLabel()),
@@ -106,8 +118,9 @@ internal fun Screen.MigrateMangaDialog(
                 TextButton(
                     onClick = {
                         scope.launchIO {
-                            viewModel.migrateManga(replace = false)
-                            withUIContext { onComplete() }
+                            if (viewModel.migrateManga(replace = false)) {
+                                withUIContext { onComplete() }
+                            }
                         }
                     },
                 ) {
@@ -116,8 +129,9 @@ internal fun Screen.MigrateMangaDialog(
                 TextButton(
                     onClick = {
                         scope.launchIO {
-                            viewModel.migrateManga(replace = true)
-                            withUIContext { onComplete() }
+                            if (viewModel.migrateManga(replace = true)) {
+                                withUIContext { onComplete() }
+                            }
                         }
                     },
                 ) {
@@ -138,10 +152,15 @@ class MigrateDialogViewModel(
     private val migrateManga: MigrateMangaUseCase,
 ) : ViewModel() {
 
+    private val migrationMutex = Mutex()
+    private var migrationSession = MigrationSession()
+
     val state: StateFlow<MigrateDialogViewModel.State>
         field = MutableStateFlow<MigrateDialogViewModel.State>(State())
 
     fun init(current: Manga, target: Manga) {
+        if (state.value.current?.id == current.id && state.value.target?.id == target.id) return
+        migrationSession = MigrationSession()
         val applicableFlags = buildList {
             MigrationFlag.entries.forEach {
                 val applicable = when (it) {
@@ -174,14 +193,32 @@ class MigrateDialogViewModel(
         }
     }
 
-    suspend fun migrateManga(replace: Boolean) {
-        val currentState = state.value
-        val current = currentState.current ?: return
-        val target = currentState.target ?: return
-        sourcePreference.migrationFlags.set(currentState.selectedFlags)
-        state.update { it.copy(isMigrating = true) }
-        migrateManga(current, target, replace)
-        state.update { it.copy(isMigrating = false, isMigrated = true) }
+    suspend fun migrateManga(replace: Boolean): Boolean {
+        if (!migrationMutex.tryLock()) return false
+        return try {
+            val currentState = state.value
+            if (currentState.isMigrating || currentState.isMigrated) return false
+            val current = currentState.current ?: return false
+            val target = currentState.target ?: return false
+            state.update { it.copy(isMigrating = true, error = null) }
+            sourcePreference.migrationFlags.set(currentState.selectedFlags)
+            migrateManga(current, target, replace, migrationSession).getOrThrow()
+            state.update { it.copy(isMigrated = true) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            state.update { it.copy(error = e) }
+            false
+        } finally {
+            state.update {
+                it.copy(
+                    isMigrating = false,
+                    cleanupPending = migrationSession.state.value is MigrationSession.State.CleanupPending,
+                )
+            }
+            migrationMutex.unlock()
+        }
     }
 
     data class State(
@@ -191,5 +228,7 @@ class MigrateDialogViewModel(
         val selectedFlags: Set<MigrationFlag> = emptySet(),
         val isMigrating: Boolean = false,
         val isMigrated: Boolean = false,
+        val error: Throwable? = null,
+        val cleanupPending: Boolean = false,
     )
 }

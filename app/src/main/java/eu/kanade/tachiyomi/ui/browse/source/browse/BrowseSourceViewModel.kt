@@ -31,6 +31,8 @@ import eu.kanade.tachiyomi.source.builtin.base.AlignedSourceCategory
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.util.removeCovers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +44,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.mapAsCheckboxState
 import tachiyomi.core.common.util.lang.launchIO
@@ -115,10 +115,11 @@ class BrowseSourceViewModel(
     }
 
     fun selectCategory(category: AlignedSourceCategory) {
+        val source = source ?: return
         state.update {
             it.copy(
-                filters = category.filters,
-                listing = Listing.Search(query = null, filters = category.filters),
+                filters = source.snapshotFilters(category.filters),
+                listing = Listing.Search(query = null, filters = source.snapshotFilters(category.filters)),
                 toolbarQuery = null,
                 selectedSourceCategory = category.name,
                 dialog = null,
@@ -192,7 +193,12 @@ class BrowseSourceViewModel(
     }
 
     fun setListing(listing: Listing) {
-        state.update { it.copy(listing = listing, toolbarQuery = null, selectedSourceCategory = null) }
+        val snapshot = if (listing is Listing.Search) {
+            listing.copy(filters = source?.snapshotFilters(listing.filters) ?: FilterList())
+        } else {
+            listing
+        }
+        state.update { it.copy(listing = snapshot, toolbarQuery = null, selectedSourceCategory = null) }
     }
 
     fun setFilters(filters: FilterList) {
@@ -204,14 +210,15 @@ class BrowseSourceViewModel(
     }
 
     fun search(query: String? = null, filters: FilterList? = null) {
+        val source = source ?: return
         val input = state.value.listing as? Listing.Search
-            ?: Listing.Search(query = null, filters = source?.getFilterList() ?: FilterList())
+            ?: Listing.Search(query = null, filters = source.getFilterList())
 
         state.update {
             it.copy(
                 listing = input.copy(
                     query = query ?: input.query,
-                    filters = filters ?: input.filters,
+                    filters = source.snapshotFilters(filters ?: input.filters),
                 ),
                 toolbarQuery = query ?: input.query,
                 selectedSourceCategory = null,
@@ -220,7 +227,8 @@ class BrowseSourceViewModel(
     }
 
     fun searchGenre(genreName: String) {
-        val defaultFilters = source?.getFilterList() ?: return
+        val source = source ?: return
+        val defaultFilters = source.getFilterList()
         var genreExists = false
 
         filter@ for (sourceFilter in defaultFilters) {
@@ -255,7 +263,7 @@ class BrowseSourceViewModel(
                 Listing.Search(query = genreName, filters = defaultFilters)
             }
             it.copy(
-                filters = defaultFilters,
+                filters = source.snapshotFilters(defaultFilters),
                 listing = listing,
                 toolbarQuery = listing.query,
                 selectedSourceCategory = null,

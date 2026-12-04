@@ -26,7 +26,10 @@ import io.github.jukomu.jmcomic.api.model.SearchQuery
 import io.github.jukomu.jmcomic.core.client.JmComicClient
 import io.github.jukomu.jmcomic.core.config.JmConfiguration
 import io.github.jukomu.jmcomic.core.crypto.JmImageTool
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -39,21 +42,25 @@ class JmcomicSource(
 ) : BaseAlignedMangaSource() {
 
     override val name: String = "JMComic"
-    override val baseUrl: String get() = getSourcePreferences().getString(PREF_KEY_BASE_URL, DEFAULT_DOMAIN)
-        ?: DEFAULT_DOMAIN
+    override val baseUrl: String get() = jmPublicBaseUrl(
+        getSourcePreferences().getString(PREF_KEY_BASE_URL, DEFAULT_DOMAIN).orEmpty().ifBlank { DEFAULT_DOMAIN },
+    )
 
     private val imageProcessor by lazy { AndroidImageProcessor() }
 
     @Volatile
-    private var _jmClient: JmComicClient? = null
+    private var cachedJmClient: JmComicClient? = null
 
     @Volatile
     private var authenticatedAccount: String? = null
 
+    @Volatile
+    private var authenticatedClient: JmComicClient? = null
+
     private fun getClient(): JmComicClient {
-        _jmClient?.let { return it }
+        cachedJmClient?.let { return it }
         synchronized(this) {
-            _jmClient?.let { return it }
+            cachedJmClient?.let { return it }
             val prefs = getSourcePreferences()
             val clientTypeStr = prefs.getString(PREF_KEY_CLIENT_TYPE, "HTML") ?: "HTML"
             val clientType = if (clientTypeStr == "API") ClientType.API else ClientType.HTML
@@ -81,7 +88,7 @@ class JmcomicSource(
 
             return try {
                 val client = JmComicClient.create(builder.build())
-                _jmClient = client
+                cachedJmClient = client
                 client
             } catch (e: Throwable) {
                 throw IllegalStateException(
@@ -102,21 +109,26 @@ class JmcomicSource(
 
     override suspend fun login(account: String, password: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val res = getClient().login(account.trim(), password.trim())
-            if (res.isSuccess) {
-                authenticatedAccount = account.trim()
-                getSourcePreferences().edit()
-                    .putString(PREF_KEY_USERNAME, account.trim())
-                    .putString(PREF_KEY_PASSWORD, password.trim())
-                    .apply()
-            } else {
-                throw res.exceptionOrNull() ?: IllegalStateException("登录失败，请检查账号密码")
+            synchronized(this@JmcomicSource) {
+                val client = getClient()
+                val res = client.login(account.trim(), password.trim())
+                if (res.isSuccess) {
+                    authenticatedAccount = account.trim()
+                    authenticatedClient = client
+                    getSourcePreferences().edit()
+                        .putString(PREF_KEY_USERNAME, account.trim())
+                        .putString(PREF_KEY_PASSWORD, password.trim())
+                        .apply()
+                } else {
+                    throw res.exceptionOrNull() ?: IllegalStateException("登录失败，请检查账号密码")
+                }
             }
         }
     }
 
+    @Synchronized
     override fun logout() {
-        authenticatedAccount = null
+        invalidateClient()
         getSourcePreferences().edit()
             .remove(PREF_KEY_USERNAME)
             .remove(PREF_KEY_PASSWORD)
@@ -194,21 +206,24 @@ class JmcomicSource(
         return AlignedPageResult(mangas, hasNext)
     }
 
-    override suspend fun addFavoriteComic(comicId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val cleanId = extractComicId(comicId)
-        runCatching {
-            ensureLoggedIn()
-            getClient().favouriteComic(cleanId).getOrThrow()
-            Unit
-        }
-    }
+    private val favoriteMutex = Mutex()
 
-    override suspend fun removeFavoriteComic(comicId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun addFavoriteComic(comicId: String): Result<Unit> = setFavorite(comicId, true)
+
+    override suspend fun removeFavoriteComic(comicId: String): Result<Unit> = setFavorite(comicId, false)
+
+    private suspend fun setFavorite(comicId: String, desired: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanId = extractComicId(comicId)
-        runCatching {
-            ensureLoggedIn()
-            getClient().favouriteComic(cleanId).getOrThrow()
-            Unit
+        favoriteMutex.withLock {
+            runCatching {
+                ensureLoggedIn()
+                val client = getClient()
+                ensureFavoriteState(
+                    desired = desired,
+                    currentState = { client.getComicDetail(cleanId).getOrThrow().isFavorite() },
+                    toggle = { client.favouriteComic(cleanId).getOrThrow() },
+                )
+            }.onFailure { if (it is CancellationException) throw it }
         }
     }
 
@@ -221,9 +236,13 @@ class JmcomicSource(
             .mode(io.github.jukomu.jmcomic.api.enums.ForumMode.ALL)
             .page(page)
             .build()
-        val commentList = getClient().getComments(query).getOrThrow()
+        val client = getClient()
+        val commentList = client.getComments(query).getOrThrow()
         val list: List<io.github.jukomu.jmcomic.api.model.JmComment> = commentList.list() ?: emptyList()
-        val totalComments = commentList.total()
+        val isApi = client.rawClient.clientType == ClientType.API
+        // HTML reports only this page's count. Probe one further page while nonempty.
+        val hasNext = jmHasNextCommentPage(isApi, page, commentList.total(), list.size)
+        val totalComments = if (isApi) commentList.total() else 0
 
         fun mapJmComment(c: io.github.jukomu.jmcomic.api.model.JmComment): AlignedComment {
             val level = c.expinfoData?.level ?: c.expinfo?.filter { it.isDigit() }?.toIntOrNull() ?: 0
@@ -251,15 +270,14 @@ class JmcomicSource(
         }
 
         val mapped = list.map { mapJmComment(it) }
-        val pageSize = 20
-        val totalPages = if (totalComments > 0) ((totalComments + pageSize - 1) / pageSize) else 1
+        val totalPages = if (isApi) ((totalComments + 9) / 10).coerceAtLeast(1) else page + if (hasNext) 1 else 0
 
         AlignedCommentPage(
             comments = mapped,
             currentPage = page,
             totalPages = totalPages.coerceAtLeast(1),
             totalComments = totalComments,
-            hasNextPage = page < totalPages,
+            hasNextPage = hasNext,
         )
     }
 
@@ -272,7 +290,9 @@ class JmcomicSource(
         }
     }
 
-    override suspend fun replyComment(comicId: String, commentId: String, content: String): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun replyComment(comicId: String, commentId: String, content: String): Result<Unit> = withContext(
+        Dispatchers.IO,
+    ) {
         runCatching {
             ensureLoggedIn()
             val cleanId = extractComicId(comicId)
@@ -357,7 +377,7 @@ class JmcomicSource(
                     this.name = "全一话"
                     this.chapter_number = 1f
                     this.date_upload = album.addTime()?.toLongOrNull()?.let { it * 1000L } ?: 0L
-                }
+                },
             )
         }
 
@@ -402,7 +422,7 @@ class JmcomicSource(
             setDefaultValue("HTML")
             summary = "%s"
             setOnPreferenceChangeListener { _, _ ->
-                _jmClient = null
+                invalidateClient()
                 true
             }
         }
@@ -411,12 +431,20 @@ class JmcomicSource(
             title = "用户名 / 账号 (可选)"
             summary = "登录后可同步收藏夹与历史记录"
             dialogTitle = "输入账号"
+            setOnPreferenceChangeListener { _, _ ->
+                invalidateClient()
+                true
+            }
         }
         val passwordPref = EditTextPreference(screen.context).apply {
             key = PREF_KEY_PASSWORD
             title = "密码 (可选)"
             summary = "用于登录 JMComic"
             dialogTitle = "输入密码"
+            setOnPreferenceChangeListener { _, _ ->
+                invalidateClient()
+                true
+            }
         }
         val domainPref = EditTextPreference(screen.context).apply {
             key = PREF_KEY_BASE_URL
@@ -425,7 +453,7 @@ class JmcomicSource(
             summary = "%s"
             dialogTitle = "输入 API 域名（如 www.cdnaspa.vip）"
             setOnPreferenceChangeListener { _, _ ->
-                _jmClient = null
+                invalidateClient()
                 true
             }
         }
@@ -435,7 +463,7 @@ class JmcomicSource(
             summary = "如果直连无法访问，可配置本地代理（如 127.0.0.1）"
             dialogTitle = "输入代理 IP"
             setOnPreferenceChangeListener { _, _ ->
-                _jmClient = null
+                invalidateClient()
                 true
             }
         }
@@ -445,7 +473,7 @@ class JmcomicSource(
             summary = "代理端口（如 7890）"
             dialogTitle = "输入代理端口"
             setOnPreferenceChangeListener { _, _ ->
-                _jmClient = null
+                invalidateClient()
                 true
             }
         }
@@ -481,7 +509,9 @@ class JmcomicSource(
         val chunkIndex = (clientPage - 1) % chunksPerPage
 
         val cached = lastServerCache
-        val searchPage = if (clientPage > 1 && cached != null && cached.key == cacheKey && cached.serverPage == serverPage) {
+        val searchPage = if (clientPage > 1 && cached != null && cached.key == cacheKey &&
+            cached.serverPage == serverPage
+        ) {
             cached.searchPage
         } else {
             val fetched = fetcher(serverPage)
@@ -529,20 +559,28 @@ class JmcomicSource(
         return AlignedPageResult(mangas, hasNext)
     }
 
+    @Synchronized
+    private fun invalidateClient() {
+        cachedJmClient = null
+        authenticatedAccount = null
+        authenticatedClient = null
+        lastServerCache = null
+    }
+
     private fun ensureLoggedIn() {
         val username = getSourcePreferences().getString(PREF_KEY_USERNAME, null)
         val password = getSourcePreferences().getString(PREF_KEY_PASSWORD, null)
         if (username.isNullOrBlank() || password.isNullOrBlank()) return
 
         val account = username.trim()
-        if (authenticatedAccount == account) return
-
         synchronized(this) {
-            if (authenticatedAccount == account) return
-            runCatching { getClient().login(account, password.trim()) }
+            val client = getClient()
+            if (authenticatedAccount == account && authenticatedClient === client) return
+            runCatching { client.login(account, password.trim()) }
                 .onSuccess { result ->
                     if (result.isSuccess) {
                         authenticatedAccount = account
+                        authenticatedClient = client
                     }
                 }
         }
@@ -564,7 +602,10 @@ class JmcomicSource(
         val options = categoryOptions { CategoryFilter() }
         categories.mapNotNull { category ->
             val index = CATEGORY_VALUES.indexOfFirst { it.value == category.slug() || it.value == category.id() }
-            options.getOrNull(index - 1)?.copy(name = category.name().takeUnless { it.isNullOrBlank() } ?: CATEGORY_LABELS[index])
+            options.getOrNull(index - 1)?.copy(
+                name =
+                category.name().takeUnless { it.isNullOrBlank() } ?: CATEGORY_LABELS[index],
+            )
         }.distinctBy { it.name }
     }
 
@@ -585,7 +626,26 @@ class JmcomicSource(
         private val CATEGORY_LABELS = arrayOf("全部", "同人", "单本", "短篇", "其他", "韩漫", "美漫", "Cosplay", "3D")
         private val CATEGORY_VALUES = arrayOf(
             Category.ALL, Category.DOUJIN, Category.SINGLE, Category.SHORT,
-            Category.OTHER, Category.KOREAN, Category.AMERICAN, Category.COSPLAY, Category.IMAGE_3D
+            Category.OTHER, Category.KOREAN, Category.AMERICAN, Category.COSPLAY, Category.IMAGE_3D,
         )
+    }
+}
+
+internal fun jmPublicBaseUrl(domain: String): String {
+    val trimmed = domain.trim().trimEnd('/')
+    return if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) trimmed else "https://$trimmed"
+}
+
+internal fun jmHasNextCommentPage(isApi: Boolean, page: Int, total: Int, count: Int): Boolean =
+    if (isApi) page.toLong() * 10 < total else count > 0
+
+internal suspend fun ensureFavoriteState(
+    desired: Boolean,
+    currentState: suspend () -> Boolean,
+    toggle: suspend () -> Unit,
+) {
+    if (currentState() != desired) {
+        toggle()
+        check(currentState() == desired) { "JMComic favorite state did not update" }
     }
 }

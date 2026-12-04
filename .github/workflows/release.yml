@@ -6,6 +6,7 @@ on:
 
 env:
   MIHON_GITHUB_RELEASE: true
+  ORG_GRADLE_PROJECT_apiSourcesDir: ${{ github.workspace }}/_api
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,10 +35,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Checkout API sources
+        uses: ./.github/actions/checkout-apis
+
       - name: Set up JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
-          java-version-file: .github/.java-version
+          java-version: |
+            17
+            21
           distribution: temurin
 
       - name: Set up Gradle
@@ -89,10 +95,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Checkout API sources
+        uses: ./.github/actions/checkout-apis
+
       - name: Set up JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
-          java-version-file: .github/.java-version
+          java-version: |
+            17
+            21
           distribution: temurin
 
       - name: Set up Gradle

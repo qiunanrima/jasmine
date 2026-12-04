@@ -55,10 +55,11 @@ import eu.kanade.tachiyomi.source.builtin.base.AlignedPageResult
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import tachiyomi.presentation.core.util.plus
 import mihon.app.di.appGraph
 import mihon.domain.manga.model.toDomainManga
 import mihon.icons.materialsymbols.MaterialSymbols
@@ -76,6 +77,7 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
+import tachiyomi.presentation.core.util.plus
 
 /**
  * 远程“我喜欢/我的收藏”界面父类：
@@ -151,29 +153,42 @@ open class BaseRemoteFavoritesScreen(
         var isRefreshing by remember { mutableStateOf(false) }
         var isLoadingMore by remember { mutableStateOf(false) }
         var errorMessage by remember { mutableStateOf<String?>(null) }
+        var loadJob by remember { mutableStateOf<Job?>(null) }
+        var loadGeneration by remember { mutableIntStateOf(0) }
 
         val loadData: (isRefresh: Boolean) -> Unit = { isRefresh ->
             val curSource = source
             if (curSource != null) {
+                val generation = ++loadGeneration
+                loadJob?.cancel()
+                isLoadingMore = false
+                hasNextPage = false
                 if (isRefresh) {
                     isRefreshing = true
                 } else {
                     isLoading = true
                 }
                 errorMessage = null
-                scope.launch {
+                loadJob = scope.launch {
                     try {
                         val result = withContext(Dispatchers.IO) {
                             loadPage(curSource, 1)
                         }
-                        items = result.mangas
+                        if (generation != loadGeneration) return@launch
+                        items = result.mangas.distinctBy { it.url }
                         currentPage = 1
                         hasNextPage = result.hasNextPage
-                    } catch (e: Throwable) {
-                        errorMessage = e.message ?: "加载收藏列表失败"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (generation == loadGeneration) {
+                            errorMessage = e.message ?: "加载收藏列表失败"
+                        }
                     } finally {
-                        isLoading = false
-                        isRefreshing = false
+                        if (generation == loadGeneration) {
+                            isLoading = false
+                            isRefreshing = false
+                        }
                     }
                 }
             }
@@ -184,19 +199,24 @@ open class BaseRemoteFavoritesScreen(
             if (curSource != null && hasNextPage && !isLoadingMore && !isLoading && !isRefreshing) {
                 isLoadingMore = true
                 val nextPage = currentPage + 1
-                scope.launch {
+                val generation = loadGeneration
+                loadJob = scope.launch {
                     try {
                         val result = withContext(Dispatchers.IO) {
                             loadPage(curSource, nextPage)
                         }
-                        val newItems = result.mangas
-                        items = items + newItems
+                        if (generation != loadGeneration) return@launch
+                        items = (items + result.mangas).distinctBy { it.url }
                         currentPage = nextPage
                         hasNextPage = result.hasNextPage
-                    } catch (e: Throwable) {
-                        snackbarHostState.showSnackbar("加载更多失败: ${e.message ?: "未知错误"}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (generation == loadGeneration) {
+                            snackbarHostState.showSnackbar("加载更多失败: ${e.message ?: "未知错误"}")
+                        }
                     } finally {
-                        isLoadingMore = false
+                        if (generation == loadGeneration) isLoadingMore = false
                     }
                 }
             }
@@ -329,16 +349,6 @@ open class BaseRemoteFavoritesScreen(
                         ),
                     ),
                 )
-                if (showLoginDialog) {
-                    AlignedSourceLoginDialog(
-                        source = curSource,
-                        onDismissRequest = { showLoginDialog = false },
-                        onLoginSuccess = {
-                            showLoginDialog = false
-                            loadData(true)
-                        },
-                    )
-                }
                 return@Scaffold
             }
 
@@ -486,7 +496,9 @@ open class BaseRemoteFavoritesScreen(
                                         items = items.filter { it.url != comic.url }
                                         snackbarHostState.showSnackbar("已取消收藏《${comic.title}》")
                                     } else {
-                                        snackbarHostState.showSnackbar("取消收藏失败: ${result.exceptionOrNull()?.message ?: "未知错误"}")
+                                        snackbarHostState.showSnackbar(
+                                            "取消收藏失败: ${result.exceptionOrNull()?.message ?: "未知错误"}",
+                                        )
                                     }
                                 }
                             }

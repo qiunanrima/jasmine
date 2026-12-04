@@ -49,6 +49,10 @@ class MangaRepositoryImpl(
             .awaitAsOneOrNull()
     }
 
+    override suspend fun getMangaBySourceId(sourceId: Long): List<Manga> = database.mangasQueries
+        .getMangaBySource(sourceId, MangaMapper::mapManga)
+        .awaitAsList()
+
     override fun getMangaByUrlAndSourceIdAsFlow(url: String, sourceId: Long): Flow<Manga?> {
         return database.mangasQueries
             .getMangaByUrlAndSource(url, sourceId, MangaMapper::mapManga)

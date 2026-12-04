@@ -116,7 +116,7 @@ internal class HttpPageLoader(
      * Retries a page. This method is only called from user interaction on the viewer.
      */
     override fun retryPage(page: ReaderPage) {
-        if (page.status is Page.State.Error) {
+        if (page.status is Page.State.Error || page.status == Page.State.Ready) {
             page.status = Page.State.Queue
         }
         queue.offer(PriorityPage(page, PriorityPage.RETRY))
@@ -178,6 +178,10 @@ internal class HttpPageLoader(
             }
             val imageUrl = page.imageUrl!!
 
+            if (force) {
+                // A Ready page can still contain an undecodable cached response.
+                chapterCache.getImageFile(imageUrl).delete()
+            }
             if (force || !chapterCache.isImageInCache(imageUrl)) {
                 page.status = Page.State.DownloadImage
                 val imageResponse = source.getImage(page)

@@ -46,4 +46,5 @@ When creating a fork, remember to:
 - To avoid installation conflicts:
     - Change the `applicationId` in [`build.gradle.kts`](https://github.com/mihonapp/mihon/blob/main/app/build.gradle.kts)
 - To avoid having your data polluting the main app's analytics and crash report services:
-    - If you want to use Firebase analytics, replace [`google-services.json`](https://github.com/mihonapp/mihon/blob/main/app/src/standard/google-services.json) with your own
+    - If you want to use Firebase analytics, replace [`app/google-services.json`](app/google-services.json) with your own configuration registered for the actual application ID and any build variant suffixes you use.
+    - Jasmine builds disable Firebase by default, including `-Pdist=ci` and `-Pdist=github`. They use the no-op telemetry implementation and still run Release code and resource shrinking. After installing your own Firebase configuration, pass `-Pinclude-telemetry=true` to enable analytics and crash reporting.

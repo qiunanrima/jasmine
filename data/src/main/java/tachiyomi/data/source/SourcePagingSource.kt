@@ -62,8 +62,13 @@ abstract class BaseSourcePagingSource(
 
             val manga = mangasPage.mangas
                 .map { it.toDomainManga(source.id) }
-                .filter { seenManga.add(it.url) }
+                .distinctBy { it.url }
+                .filterNot { it.url in seenManga }
                 .let { networkToLocalManga(it) }
+
+            seenManga.addAll(manga.map { it.url })
+            // Identity compatibility may return a historical stored URL for a canonical network URL.
+            seenManga.addAll(mangasPage.mangas.map { it.url })
 
             LoadResult.Page(
                 data = manga,

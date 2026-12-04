@@ -28,30 +28,76 @@ class ChapterRepositoryImpl(
     override suspend fun addAll(chapters: List<Chapter>): List<Chapter> {
         return try {
             database.transactionWithResult {
-                chapters.map { chapter ->
-                    val chapterId = database.chaptersQueries.insertReturningId(
-                        chapter.mangaId,
-                        chapter.url,
-                        chapter.name,
-                        chapter.scanlator,
-                        chapter.read,
-                        chapter.bookmark,
-                        chapter.lastPageRead,
-                        chapter.chapterNumber,
-                        chapter.sourceOrder,
-                        chapter.dateFetch,
-                        chapter.dateUpload,
-                        chapter.version,
-                        chapter.memo,
-                    )
-                        .awaitAsOne()
-                    chapter.copy(id = chapterId)
-                }
+                insertChapters(chapters)
             }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             emptyList()
         }
+    }
+
+    private suspend fun insertChapters(chapters: List<Chapter>): List<Chapter> = chapters.map { chapter ->
+        val chapterId = database.chaptersQueries.insertReturningId(
+            chapter.mangaId,
+            chapter.url,
+            chapter.name,
+            chapter.scanlator,
+            chapter.read,
+            chapter.bookmark,
+            chapter.lastPageRead,
+            chapter.chapterNumber,
+            chapter.sourceOrder,
+            chapter.dateFetch,
+            chapter.dateUpload,
+            chapter.version,
+            chapter.memo,
+        ).awaitAsOne()
+        chapter.copy(id = chapterId)
+    }
+
+    override suspend fun syncChapters(
+        chaptersToAdd: List<Chapter>,
+        chapterIdsToDelete: List<Long>,
+        chapterUpdates: List<ChapterUpdate>,
+        markDuplicateAsRead: Boolean,
+    ): List<Chapter> = database.transactionWithResult {
+        // Read state after acquiring the transaction, rather than using the source fetch's snapshot.
+        val currentChapters = chaptersToAdd.map { it.mangaId }.distinct()
+            .flatMap { getChapterByMangaId(it, applyScanlatorFilter = false) }
+        val deletedIds = chapterIdsToDelete.toHashSet()
+        val replacements = currentChapters
+            .filter { it.id in deletedIds && it.isRecognizedNumber }
+            .groupBy { it.mangaId to it.chapterNumber }
+        val readNumbers = currentChapters
+            .filter { it.read && it.isRecognizedNumber }
+            .mapTo(mutableSetOf()) { it.mangaId to it.chapterNumber }
+        val mergedChapters = chaptersToAdd.map { chapter ->
+            if (!chapter.isRecognizedNumber) return@map chapter
+            val key = chapter.mangaId to chapter.chapterNumber
+            val previous = replacements[key]
+            if (previous.isNullOrEmpty()) {
+                return@map if (markDuplicateAsRead && key in readNumbers) chapter.copy(read = true) else chapter
+            }
+
+            val memo = chapter.memo.toMutableMap()
+            // Preserve all old memo keys; the most recently modified chapter wins conflicts.
+            previous.sortedWith(compareBy<Chapter> { it.lastModifiedAt }.thenBy { it.id })
+                .forEach { memo.putAll(it.memo) }
+            chapter.copy(
+                read = previous.any { it.read },
+                bookmark = previous.any { it.bookmark },
+                lastPageRead = previous.maxOf { it.lastPageRead },
+                version = maxOf(chapter.version, previous.maxOf { it.version }),
+                memo = JsonObject(memo),
+                dateFetch = previous.minOf { it.dateFetch },
+            )
+        }
+        if (chapterIdsToDelete.isNotEmpty()) {
+            database.chaptersQueries.removeChaptersWithIds(chapterIdsToDelete)
+        }
+        val added = insertChapters(mergedChapters)
+        partialUpdate(*chapterUpdates.toTypedArray())
+        added
     }
 
     override suspend fun update(chapterUpdate: ChapterUpdate) {
@@ -70,6 +116,7 @@ class ChapterRepositoryImpl(
                     url = chapterUpdate.url,
                     name = chapterUpdate.name,
                     scanlator = chapterUpdate.scanlator,
+                    clearScanlator = chapterUpdate.clearScanlator,
                     read = chapterUpdate.read,
                     bookmark = chapterUpdate.bookmark,
                     lastPageRead = chapterUpdate.lastPageRead,

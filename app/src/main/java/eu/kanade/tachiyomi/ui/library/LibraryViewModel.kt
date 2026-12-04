@@ -675,6 +675,11 @@ class LibraryViewModel(
                 val lastMangaIndex = items.indexOf(lastSelected)
                 val curMangaIndex = items.indexOf(manga.id)
 
+                if (lastMangaIndex < 0 || curMangaIndex < 0) {
+                    list.add(manga.id)
+                    return@mutate
+                }
+
                 val selectionRange = when {
                     lastMangaIndex < curMangaIndex -> lastMangaIndex..curMangaIndex
                     curMangaIndex < lastMangaIndex -> curMangaIndex..lastMangaIndex

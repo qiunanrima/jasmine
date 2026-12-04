@@ -110,12 +110,11 @@ class FetchInterval(
         val latestDate = instant.toLocalDateTime(timeZone).date.atStartOfDayIn(timeZone)
 
         val daysSinceLatest = (dateTime.toInstant(timeZone) - latestDate).inWholeDays
-        val cycle = daysSinceLatest.floorDiv(
-            interval.absoluteValue.takeIf { interval < 0 }
-                ?: increaseInterval(interval, daysSinceLatest, increaseWhenOver = 10),
-        )
+        val effectiveInterval = interval.absoluteValue.takeIf { interval < 0 }
+            ?: increaseInterval(interval, daysSinceLatest, increaseWhenOver = 10)
+        val cycle = daysSinceLatest.floorDiv(effectiveInterval)
 
-        val offsetDays = ((cycle + 1) * interval.absoluteValue.toLong()).days
+        val offsetDays = ((cycle + 1) * effectiveInterval.toLong()).days
         return latestDate.plus(offsetDays).toEpochMilliseconds()
     }
 

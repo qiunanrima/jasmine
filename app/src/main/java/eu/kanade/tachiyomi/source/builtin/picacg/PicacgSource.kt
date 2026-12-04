@@ -1,14 +1,18 @@
 package eu.kanade.tachiyomi.source.builtin.picacg
 
 import android.content.Context
+import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
+import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import com.picaapi.FilePicaTokenStore
 import com.picaapi.Pica
 import com.picaapi.PicaClient
 import com.picaapi.PicaConfig
 import com.picaapi.PicaImageQuality
+import com.picaapi.PicaNetworking
+import com.picaapi.PicaSignature
 import com.picaapi.PicaSort
 import com.picaapi.coverUrl
 import com.picaapi.toImageUrl
@@ -21,25 +25,32 @@ import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.source.builtin.base.AlignedComment
 import eu.kanade.tachiyomi.source.builtin.base.AlignedCommentPage
 import eu.kanade.tachiyomi.source.builtin.base.AlignedPageResult
+import eu.kanade.tachiyomi.source.builtin.base.AlignedSourceCategory
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
+import eu.kanade.tachiyomi.source.builtin.base.copyFilterStates
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import android.widget.Toast
-import androidx.preference.Preference
-import com.picaapi.PicaNetworking
-import com.picaapi.PicaSignature
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.File
 import java.time.Instant
 import java.util.UUID
@@ -52,12 +63,16 @@ class PicacgSource(
 ) : BaseAlignedMangaSource() {
 
     override val name: String = "PicACG"
-    override val baseUrl: String get() = getSourcePreferences().getString(PREF_KEY_BASE_URL, PicaConfig.DEFAULT_BASE_URL)
+    override val baseUrl: String get() = getSourcePreferences().getString(
+        PREF_KEY_BASE_URL,
+        PicaConfig.DEFAULT_BASE_URL,
+    )
         ?: PicaConfig.DEFAULT_BASE_URL
 
     private val tokenStore = FilePicaTokenStore(File(context.filesDir, "picacg_token.txt"))
 
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val commentPermissions = MutableStateFlow<Map<String, Boolean>>(emptyMap())
 
     init {
         coroutineScope.launch {
@@ -154,8 +169,11 @@ class PicacgSource(
                 requestBuilder.header("authorization", token)
             }
 
-            testClient.newCall(requestBuilder.build()).execute().use { _ ->
-                System.currentTimeMillis() - start
+            testClient.newCall(requestBuilder.build()).execute().use { response ->
+                channelLatencyOrUnavailable(
+                    isSuccessful = response.isSuccessful,
+                    elapsedMillis = System.currentTimeMillis() - start,
+                )
             }
         } catch (_: Exception) {
             Long.MAX_VALUE
@@ -213,7 +231,17 @@ class PicacgSource(
             .filter { !it.isWeb }
             .mapNotNull { it.title?.takeIf(String::isNotBlank) }
             .distinct()
-        categoryOptions { CategoryFilter((listOf("全部") + names).toTypedArray()) }
+        names.map { name ->
+            val selectedCategory = CategoryFilterGroup(names).apply {
+                state.filterIsInstance<Filter.CheckBox>().firstOrNull { it.name == name }?.state = true
+            }
+            val filters = FilterList(
+                getFilterList().map { filter ->
+                    if (filter is CategoryFilterGroup) selectedCategory else filter
+                },
+            )
+            AlignedSourceCategory(name, filters)
+        }
     }
 
     override val isUserLoggedIn: Boolean
@@ -224,12 +252,12 @@ class PicacgSource(
 
     override suspend fun login(account: String, password: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val res = picaClient.login(account.trim(), password.trim())
+            val res = picaClient.login(account, password)
             if (res is com.picaapi.PicaResult.Success) {
                 tokenStore.saveToken(res.data.token)
                 getSourcePreferences().edit()
-                    .putString(PREF_KEY_EMAIL, account.trim())
-                    .putString(PREF_KEY_PASSWORD, password.trim())
+                    .putString(PREF_KEY_EMAIL, account)
+                    .putString(PREF_KEY_PASSWORD, password)
                     .apply()
             } else if (res is com.picaapi.PicaResult.Failure) {
                 throw res.toException()
@@ -271,44 +299,50 @@ class PicacgSource(
         return parseComicListData(res.comics)
     }
 
-    override suspend fun addFavoriteComic(comicId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val cleanId = extractComicId(comicId)
-        runCatching {
-            ensureLoggedIn()
-            val res = picaClient.favouriteComic(cleanId)
-            if (res is com.picaapi.PicaResult.Failure) {
-                throw res.toException()
-            }
-            if (res is com.picaapi.PicaResult.Success && res.data.action == "un_favourite") {
-                val secondRes = picaClient.favouriteComic(cleanId)
-                if (secondRes is com.picaapi.PicaResult.Failure) {
-                    throw secondRes.toException()
-                }
-            }
-            Unit
-        }
-    }
+    private val favoriteMutex = Mutex()
 
-    override suspend fun removeFavoriteComic(comicId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun addFavoriteComic(comicId: String): Result<Unit> = setFavorite(comicId, desired = true)
+
+    override suspend fun removeFavoriteComic(comicId: String): Result<Unit> = setFavorite(comicId, desired = false)
+
+    private suspend fun setFavorite(comicId: String, desired: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanId = extractComicId(comicId)
-        runCatching {
-            ensureLoggedIn()
-            val res = picaClient.favouriteComic(cleanId)
-            if (res is com.picaapi.PicaResult.Failure) {
-                throw res.toException()
+        favoriteMutex.withLock {
+            runCatching {
+                ensureLoggedIn()
+                ensureFavoriteState(
+                    desired = desired,
+                    currentState = {
+                        picaClient.getComicDetail(cleanId).getOrThrow().comic?.isFavourite
+                            ?: throw IllegalStateException("Could not read PicACG favorite state: $cleanId")
+                    },
+                    toggle = { picaClient.favouriteComic(cleanId).getOrThrow() },
+                )
+            }.onFailure {
+                if (it is CancellationException) throw it
             }
-            if (res is com.picaapi.PicaResult.Success && res.data.action == "favourite") {
-                val secondRes = picaClient.favouriteComic(cleanId)
-                if (secondRes is com.picaapi.PicaResult.Failure) {
-                    throw secondRes.toException()
-                }
-            }
-            Unit
         }
     }
 
     override val supportsComments: Boolean = true
     override val canPostComment: Boolean get() = isUserLoggedIn
+
+    override suspend fun supportsCommentsFor(manga: SManga): Boolean = withContext(Dispatchers.IO) {
+        val comicId = extractComicId(manga.url)
+        if (!commentPermissions.value.containsKey(comicId)) {
+            runCatching { fetchMangaDetails(comicId) }
+                .onFailure { if (it is CancellationException) throw it }
+        }
+        isCommentAllowed(
+            sourceSupportsComments = supportsComments,
+            mangaAllowsComments = commentPermissions.value[comicId],
+        )
+    }
+
+    override fun observeCommentsSupport(manga: SManga): Flow<Boolean> = commentPermissions
+        .map { permissions -> isCommentAllowed(supportsComments, permissions[extractComicId(manga.url)]) }
+        .distinctUntilChanged()
+        .onStart { supportsCommentsFor(manga) }
 
     override suspend fun fetchComments(comicId: String, page: Int): AlignedCommentPage = withContext(Dispatchers.IO) {
         ensureLoggedIn()
@@ -318,8 +352,15 @@ class PicacgSource(
         val rawList = commentsData?.docs.orEmpty()
         val topList = if (page == 1) res.topComments.orEmpty() else emptyList()
         val imageServer = picaClient.config.imageServer
+        val totalComments = commentsData?.total ?: (topList.size + rawList.size)
+        val pageSize = commentsData?.limit ?: rawList.size
+        val currentPage = commentsData?.page ?: page
 
-        fun mapComment(c: com.picacomic.fregata.objects.CommentObject, isTop: Boolean = false): AlignedComment {
+        fun mapComment(
+            c: com.picacomic.fregata.objects.CommentObject,
+            floor: Int,
+            isTop: Boolean = false,
+        ): AlignedComment {
             val user = c.user
             val avatarUrl = user?.avatar?.toImageUrl(imageServer)
             return AlignedComment(
@@ -332,18 +373,27 @@ class PicacgSource(
                 createdAt = c.createdAt,
                 likesCount = c.likesCount,
                 isLiked = c.isLiked,
-                floor = 0,
+                floor = floor,
                 replyCount = c.childsCount,
                 isTop = isTop || c.isTop,
             )
         }
 
-        val topMapped = topList.map { mapComment(it, isTop = true) }
-        val normalMapped = rawList.map { mapComment(it) }
+        val topMapped = topList.mapIndexed { index, comment ->
+            mapComment(
+                comment,
+                floor = pinnedCommentFloor(totalComments, topList.size, index),
+                isTop = true,
+            )
+        }
+        val normalMapped = rawList.mapIndexed { index, comment ->
+            mapComment(
+                comment,
+                floor = regularCommentFloor(totalComments, pageSize, currentPage, index),
+            )
+        }
 
         val totalPages = commentsData?.pages ?: 1
-        val totalComments = commentsData?.total ?: (topMapped.size + normalMapped.size)
-        val currentPage = commentsData?.page ?: page
 
         AlignedCommentPage(
             comments = topMapped + normalMapped,
@@ -375,14 +425,17 @@ class PicacgSource(
         }
     }
 
-    override suspend fun fetchCommentReplies(commentId: String, page: Int): AlignedCommentPage = withContext(Dispatchers.IO) {
+    override suspend fun fetchCommentReplies(commentId: String, page: Int): AlignedCommentPage = withContext(
+        Dispatchers.IO,
+    ) {
         ensureLoggedIn()
         val res = picaClient.getCommentChildren(commentId, page).getOrThrow()
         val commentsData = res.comments
         val rawList = commentsData?.docs.orEmpty()
         val imageServer = picaClient.config.imageServer
+        val totalReplies = commentsData?.total ?: rawList.size
 
-        fun mapReply(c: com.picacomic.fregata.objects.CommentObject): AlignedComment {
+        fun mapReply(c: com.picacomic.fregata.objects.CommentObject, floor: Int): AlignedComment {
             val user = c.user
             val avatarUrl = user?.avatar?.toImageUrl(imageServer)
             return AlignedComment(
@@ -395,13 +448,23 @@ class PicacgSource(
                 createdAt = c.createdAt,
                 likesCount = c.likesCount,
                 isLiked = c.isLiked,
-                floor = 0,
+                floor = floor,
                 replyCount = c.childsCount,
                 isTop = c.isTop,
             )
         }
 
-        val mapped = rawList.map { mapReply(it) }
+        val mapped = rawList.mapIndexed { index, comment ->
+            mapReply(
+                comment,
+                regularCommentFloor(
+                    totalReplies,
+                    commentsData?.limit ?: rawList.size,
+                    commentsData?.page ?: page,
+                    index,
+                ),
+            )
+        }
         val totalPages = commentsData?.pages ?: 1
         val totalComments = commentsData?.total ?: mapped.size
         val currentPage = commentsData?.page ?: page
@@ -427,16 +490,12 @@ class PicacgSource(
 
     override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult {
         ensureLoggedIn()
-        var category: String? = null
+        var categories: List<String> = emptyList()
         var sort = PicaSort.NEWEST
 
         for (filter in filters) {
             when (filter) {
-                is CategoryFilter -> {
-                    if (filter.state > 0) {
-                        category = filter.values[filter.state]
-                    }
-                }
+                is CategoryFilterGroup -> categories = selectedPicacgCategories(filter)
                 is SortFilter -> {
                     sort = filter.toSortParam()
                 }
@@ -445,8 +504,14 @@ class PicacgSource(
         }
 
         val res = if (query.isNotBlank()) {
-            picaClient.searchComics(keyword = query.trim(), sort = sort, page = page).getOrThrow()
+            picaClient.searchComics(
+                keyword = query.trim(),
+                sort = sort,
+                categories = categories.takeIf { it.isNotEmpty() },
+                page = page,
+            ).getOrThrow()
         } else {
+            val category = picacgBrowsingCategory(categories)
             picaClient.getComics(page = page, category = category, sort = sort).getOrThrow()
         }
         return parseComicListData(res.comics)
@@ -456,6 +521,7 @@ class PicacgSource(
         ensureLoggedIn()
         val detail = picaClient.getComicDetail(comicId).getOrThrow().comic
             ?: throw IllegalStateException("未获取到漫画详情: $comicId")
+        commentPermissions.update { it + (comicId to detail.isAllowComment) }
 
         return SManga.create().apply {
             this.url = "/comics/$comicId"
@@ -499,6 +565,7 @@ class PicacgSource(
                 this.chapter_number = ep.order.toFloat()
                 this.date_upload = parseIsoDate(ep.updatedAt)
             }
+            // Sources must return newest first; the chapter UI controls reading/display order.
         }.sortedByDescending { it.chapter_number }
     }
 
@@ -519,8 +586,22 @@ class PicacgSource(
 
     override fun getFilterList(): FilterList = FilterList(
         SortFilter(),
-        CategoryFilter(),
+        CategoryFilterGroup(),
     )
+
+    override fun snapshotFilters(filters: FilterList): FilterList {
+        val categories = filters.filterIsInstance<CategoryFilterGroup>().singleOrNull()
+        val fresh = FilterList(
+            getFilterList().map {
+                if (it is CategoryFilterGroup && categories != null) {
+                    CategoryFilterGroup(categories.state.map { option -> option.name })
+                } else {
+                    it
+                }
+            },
+        )
+        return copyFilterStates(filters, fresh)
+    }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         val accountPref = EditTextPreference(screen.context).apply {
@@ -603,7 +684,8 @@ class PicacgSource(
             key = PREF_KEY_IMAGE_QUALITY
             title = "图片画质"
             entries = arrayOf("低画质 (low)", "中等画质 (medium)", "高画质 (high)", "原图 (original)")
-            entryValues = arrayOf(PicaImageQuality.LOW, PicaImageQuality.MEDIUM, PicaImageQuality.HIGH, PicaImageQuality.ORIGINAL)
+            entryValues =
+                arrayOf(PicaImageQuality.LOW, PicaImageQuality.MEDIUM, PicaImageQuality.HIGH, PicaImageQuality.ORIGINAL)
             setDefaultValue(PicaImageQuality.HIGH)
             summary = "%s"
             setOnPreferenceChangeListener { _, newValue ->
@@ -665,7 +747,7 @@ class PicacgSource(
             val email = getSourcePreferences().getString(PREF_KEY_EMAIL, null)
             val password = getSourcePreferences().getString(PREF_KEY_PASSWORD, null)
             if (!email.isNullOrBlank() && !password.isNullOrBlank()) {
-                val loginResult = picaClient.login(email.trim(), password.trim())
+                val loginResult = picaClient.login(email, password)
                 if (loginResult is com.picaapi.PicaResult.Success) {
                     tokenStore.saveToken(loginResult.data.token)
                     return
@@ -687,7 +769,12 @@ class PicacgSource(
         fun toSortParam(): String = SORT_VALUES[state]
     }
 
-    private class CategoryFilter(values: Array<String> = CATEGORIES) : Filter.Select<String>("分类过滤", values, 0)
+    internal class CategoryFilterGroup(values: List<String> = CATEGORIES.drop(1)) : Filter.Group<Filter<*>>(
+        "分类过滤（多选需搜索关键词）",
+        values.map { CategoryOptionFilter(it) },
+    )
+
+    private class CategoryOptionFilter(name: String) : Filter.CheckBox(name)
 
     companion object {
         private const val PREF_KEY_EMAIL = "pref_picacg_email"
@@ -708,7 +795,43 @@ class PicacgSource(
         private val CATEGORIES = arrayOf(
             "全部", "大家都在看", "那年今天", "官方Web", "嗶咔漢化", "全彩", "長篇", "短篇",
             "同人志", "單行本", "生肉", "純愛", "百合", "耽美", "偽娘", "後宮",
-            "治癒", "美食", "Cosplay", "扶他乐园", "CG雜圖", "英語 ENG", "重口"
+            "治癒", "美食", "Cosplay", "扶他乐园", "CG雜圖", "英語 ENG", "重口",
         )
     }
 }
+
+internal suspend fun ensureFavoriteState(
+    desired: Boolean,
+    currentState: suspend () -> Boolean,
+    toggle: suspend () -> Unit,
+) {
+    if (currentState() != desired) {
+        toggle()
+        check(currentState() == desired) { "PicACG favorite state did not update" }
+    }
+}
+
+internal fun channelLatencyOrUnavailable(isSuccessful: Boolean, elapsedMillis: Long): Long =
+    if (isSuccessful) elapsedMillis else Long.MAX_VALUE
+
+internal fun picacgBrowsingCategory(categories: List<String>): String? {
+    require(categories.size <= 1) { "多选分类时请输入搜索关键词；无关键词浏览仅支持一个分类" }
+    return categories.firstOrNull()
+}
+
+internal fun isCommentAllowed(sourceSupportsComments: Boolean, mangaAllowsComments: Boolean?): Boolean =
+    sourceSupportsComments && mangaAllowsComments == true
+
+internal fun selectedPicacgCategories(filter: Filter<*>?): List<String> =
+    (filter as? Filter.Group<*>)
+        ?.state
+        ?.filterIsInstance<Filter.CheckBox>()
+        ?.filter { it.state }
+        ?.map { it.name }
+        .orEmpty()
+
+internal fun pinnedCommentFloor(totalComments: Int, pinnedCount: Int, index: Int): Int =
+    totalComments + pinnedCount - index
+
+internal fun regularCommentFloor(totalComments: Int, pageSize: Int, page: Int, index: Int): Int =
+    totalComments - pageSize * (page - 1) - index

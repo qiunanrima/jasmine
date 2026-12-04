@@ -163,5 +163,3 @@ fun Context.isPackageInstalled(packageName: String): Boolean {
         false
     }
 }
-
-

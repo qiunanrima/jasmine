@@ -6,9 +6,9 @@ import okio.buffer
 import okio.gzip
 import okio.source
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import java.io.File
 
@@ -16,8 +16,8 @@ class PicacgBackupVerifyTest {
 
     @Test
     fun testDecodePicacgBackup() {
-        val file = File("F:\\Downloads\\picacg_backup.tachibk")
-        assertTrue(file.exists(), "Backup file must exist")
+        val file = File(System.getenv("PICACG_BACKUP_FILE") ?: "F:\\Downloads\\picacg_backup.tachibk")
+        assumeTrue(file.isFile, "Set PICACG_BACKUP_FILE to run the local backup verification")
 
         val rawBytes = file.source().buffer().gzip().buffer().use { it.readByteArray() }
         assertNotNull(rawBytes)

@@ -1,0 +1,28 @@
+name: Checkout API sources
+description: Prepare pinned API bases and verify the reviewed fixes; FourKHD uses its source snapshot
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: qiunanrima/PicACG-Api-Java
+        ref: e801877f449cd305e8e413d2f8d58edf263734b9
+        path: _api/PicACG-Api-Java
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: qiunanrima/JMComic-Api-Java
+        ref: b38bb75ae1206b3afbf95aff7104aacb67fc57ef
+        path: _api/JMComic-Api-Java
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: qiunanrima/CT-Api-Java
+        ref: ff21bcb357b6b1fb17cfe80bc0226db567b0d619
+        path: _api/CT-Api-Java
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: qiunanrima/Ehentai-api-Java
+        ref: b95348637170d0ff836afacaf6943ecf75e6385a
+        path: _api/Ehentai-api-Java
+    - name: Apply and verify API fixes
+      shell: bash
+      run: python3 api/patches/manage.py apply _api

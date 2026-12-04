@@ -1,0 +1,18 @@
+// Run deterministic API regressions without live-service probes or diagnostics.
+gradle.beforeProject { project ->
+    project.tasks.withType(Test).configureEach {
+        switch (project.rootDir.name) {
+            case 'PicACG-Api-Java':
+                exclude '**/RealApiProbeTest*'
+                break
+            case 'JMComic-Api-Java':
+                include '**/*RegressionTest*'
+                include '**/RequestRetrySafetyTest*'
+                include '**/ClientInitializationRetryTest*'
+                break
+        }
+        testLogging {
+            events 'failed', 'skipped'
+        }
+    }
+}

@@ -36,7 +36,9 @@ internal class ArchiveInputStream(buffer: Long, size: Long) : InputStream() {
     }
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
-        val buffer = ByteBuffer.wrap(b, off, len)
+        if (off < 0 || len < 0 || off > b.size - len) throw IndexOutOfBoundsException()
+        if (len == 0) return 0
+        val buffer = ByteBuffer.wrap(b, off, len).slice()
         read(buffer)
         return if (buffer.hasRemaining()) buffer.remaining() else -1
     }

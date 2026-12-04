@@ -8,6 +8,8 @@ import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.drop
@@ -17,10 +19,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.GetCategories
@@ -31,6 +37,7 @@ import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
+import java.io.IOException
 
 /**
  * This class is used to manage chapter downloads in the application. It must be instantiated once
@@ -51,6 +58,7 @@ class DownloadManager(
     private val downloader: Downloader,
     private val pendingDeleter: DownloadPendingDeleter,
 ) {
+    private val mangaDeletionMutex = Mutex()
 
     val isRunning: Boolean
         get() = downloader.isRunning
@@ -58,9 +66,10 @@ class DownloadManager(
     val queueState
         get() = downloader.queueState
 
-    // For use by DownloadService only
-    fun downloaderStart() = downloader.start()
-    fun downloaderStop(reason: String? = null) = downloader.stop(reason)
+    // Worker operations only affect the run currently owned by that worker.
+    internal fun downloaderStart(canStart: () -> Boolean) = downloader.startForWorker(canStart)
+    internal fun downloaderIsRunning(token: Downloader.RunToken) = downloader.isRunning(token)
+    internal fun downloaderStop(token: Downloader.RunToken, reason: String? = null) = downloader.stop(token, reason)
 
     val isDownloaderRunning
         get() = DownloadJob.isRunningFlow(context)
@@ -273,36 +282,52 @@ class DownloadManager(
      */
     fun deleteManga(manga: Manga, source: Source, removeQueued: Boolean = true) {
         launchIO {
-            if (removeQueued) {
-                downloader.removeFromQueue(manga)
+            try {
+                deleteMangaAndAwait(manga, source, removeQueued)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e)
             }
-            provider.findMangaDir(manga.title, source)?.delete()
-            cache.removeManga(manga)
+        }
+    }
 
-            // Delete source directory if empty
-            val sourceDir = provider.findSourceDir(source)
-            if (sourceDir?.listFiles()?.isEmpty() == true) {
-                sourceDir.delete()
-                cache.removeSource(source)
+    suspend fun deleteMangaAndAwait(manga: Manga) {
+        val source = sourceManager.getOrStub(manga.source)
+        deleteMangaAndAwait(manga, source, removeQueued = true)
+    }
+
+    private suspend fun deleteMangaAndAwait(manga: Manga, source: Source, removeQueued: Boolean) = withIOContext {
+        mangaDeletionMutex.withLock {
+            try {
+                if (removeQueued) downloader.removeFromQueueAndAwait(manga)
+                val mangaDir = provider.findMangaDir(manga.title, source)
+                try {
+                    if (mangaDir != null && !mangaDir.delete()) {
+                        throw IOException("Could not delete downloaded manga: ${manga.title}")
+                    }
+                } catch (e: Exception) {
+                    // A recursive delete may have removed only some chapters; rebuild from disk.
+                    cache.invalidateCache()
+                    throw e
+                }
+                // Once files are gone, cancellation must not leave the old cache entry behind.
+                withContext(NonCancellable) { cache.removeManga(manga) }
+
+                // Delete source directory if empty
+                val sourceDir = provider.findSourceDir(source)
+                if (sourceDir?.listFiles()?.isEmpty() == true) {
+                    if (!sourceDir.delete()) throw IOException("Could not delete empty download source directory")
+                    withContext(NonCancellable) { cache.removeSource(source) }
+                }
+            } finally {
+                if (removeQueued) downloader.finishMangaDeletion(manga)
             }
         }
     }
 
     private fun removeFromDownloadQueue(chapters: List<Chapter>) {
-        val wasRunning = downloader.isRunning
-        if (wasRunning) {
-            downloader.pause()
-        }
-
-        downloader.removeFromQueue(chapters)
-
-        if (wasRunning) {
-            if (queueState.value.isEmpty()) {
-                downloader.stop()
-            } else if (queueState.value.isNotEmpty()) {
-                downloader.start()
-            }
-        }
+        downloader.removeChaptersPreservingRun(chapters)
     }
 
     /**
