@@ -29,7 +29,7 @@ if (Config.includeTelemetry) {
 }
 
 val keystorePropertiesFile = layout.settingsDirectory.file("keystore.properties").asFile
-val updateRepository = providers.gradleProperty("updateRepository").orElse("qiunanrima/mihon").get().also {
+val updateRepository = providers.gradleProperty("updateRepository").orElse("qiunanrima/jasmine").get().also {
     require(it.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))) { "Invalid updateRepository: $it" }
 }
 

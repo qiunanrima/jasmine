@@ -158,7 +158,7 @@ class GetApplicationReleaseTest {
                 isNightly = nightly,
                 commitCount = 1000,
                 versionName = "0.20.4",
-                repository = "qiunanrima/mihon",
+                repository = "qiunanrima/jasmine",
             ),
         )
 
