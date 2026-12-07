@@ -6,6 +6,11 @@ on:
 
 env:
   MIHON_GITHUB_RELEASE: true
+  ORG_GRADLE_PROJECT_apiSourcesDir: ${{ github.workspace }}/_api
+  ORG_GRADLE_PROJECT_updateRepository: ${{ github.repository }}
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,7 +18,6 @@ concurrency:
 
 jobs:
   get_tag:
-    if: github.repository == 'mihonapp/mihon'
     name: Extract tag name
     runs-on: 'ubuntu-26.04'
     outputs:
@@ -25,7 +29,6 @@ jobs:
         run: echo "tag=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
 
   build:
-    if: github.repository == 'mihonapp/mihon'
     name: Build
     runs-on: 'ubuntu-26.04'
     needs: get_tag
@@ -34,10 +37,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Checkout API sources
+        uses: ./.github/actions/checkout-apis
+
       - name: Set up JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
-          java-version-file: .github/.java-version
+          java-version: |
+            17
+            21
           distribution: temurin
 
       - name: Set up Gradle
@@ -80,7 +88,6 @@ jobs:
             mihon-x86_64-${{ needs.get_tag.outputs.tag }}.apk
 
   build_foss:
-    if: github.repository == 'mihonapp/mihon'
     name: Build (FOSS)
     runs-on: ubuntu-26.04
     needs: get_tag
@@ -89,10 +96,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Checkout API sources
+        uses: ./.github/actions/checkout-apis
+
       - name: Set up JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
-          java-version-file: .github/.java-version
+          java-version: |
+            17
+            21
           distribution: temurin
 
       - name: Set up Gradle
@@ -126,10 +138,11 @@ jobs:
           path: mihon-${{ needs.get_tag.outputs.tag }}-foss.apk
 
   release:
-    if: github.repository == 'mihonapp/mihon'
     name: Create GitHub Release
     runs-on: ubuntu-26.04
     needs: [get_tag, build, build_foss]
+    permissions:
+      contents: write
 
     steps:
       - name: Download all artifacts
@@ -149,11 +162,9 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           tag_name: ${{ needs.get_tag.outputs.tag }}
-          name: Mihon ${{ needs.get_tag.outputs.tag }}
+          name: Jasmine ${{ needs.get_tag.outputs.tag }}
           body: |
-            Consider supporting the development on [Patreon](https://www.patreon.com/mihon/membership) or [OpenCollective](https://opencollective.com/mihon/contribute) to keep Mihon improving!
-
-            Check out the [past release notes](https://github.com/mihonapp/mihon/releases) if you're upgrading from an earlier version.
+            Check out the [past release notes](https://github.com/${{ github.repository }}/releases) if you're upgrading from an earlier version.
 
             <!-->
 
@@ -173,4 +184,4 @@ jobs:
             mihon-x86_64-${{ needs.get_tag.outputs.tag }}.apk
           draft: true
           prerelease: false
-          token: ${{ secrets.MIHON_BOT_TOKEN }}
+          token: ${{ secrets.MIHON_BOT_TOKEN || github.token }}

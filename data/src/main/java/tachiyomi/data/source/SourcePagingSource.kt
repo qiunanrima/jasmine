@@ -45,12 +45,12 @@ abstract class BaseSourcePagingSource(
     private val networkToLocalManga: NetworkToLocalManga,
 ) : SourcePagingSource() {
 
-    private val seenManga = hashSetOf<String>()
+    private val seenMangaByPage = mutableMapOf<Long, Set<String>>()
 
     abstract suspend fun requestNextPage(source: Source, currentPage: Int): MangasPage
 
     override suspend fun load(params: LoadParams<Long>): LoadResult<Long, Manga> {
-        val page = params.key ?: 1
+        val page = params.key ?: 1L
 
         return try {
             val source = source()
@@ -60,14 +60,25 @@ abstract class BaseSourcePagingSource(
                     ?: throw NoResultsException()
             }
 
-            val manga = mangasPage.mangas
+            // A dropped page may be loaded again through prevKey. Its own URLs must remain visible.
+            val seenManga = if (params is LoadParams.Refresh) {
+                emptySet()
+            } else {
+                seenMangaByPage.filterKeys { it != page }.values.flatten().toHashSet()
+            }
+            val incoming = mangasPage.mangas
                 .map { it.toDomainManga(source.id) }
-                .filter { seenManga.add(it.url) }
-                .let { networkToLocalManga(it) }
+                .distinctBy { it.url }
+                .filterNot { it.url in seenManga }
+            val manga = networkToLocalManga(incoming)
+
+            if (params is LoadParams.Refresh) seenMangaByPage.clear()
+            // Identity compatibility may return a historical stored URL for a canonical network URL.
+            seenMangaByPage[page] = (manga.map { it.url } + incoming.map { it.url }).toSet()
 
             LoadResult.Page(
                 data = manga,
-                prevKey = null,
+                prevKey = (page - 1).takeIf { page > 1 },
                 nextKey = if (mangasPage.hasNextPage) page + 1 else null,
             )
         } catch (e: CancellationException) {
@@ -77,12 +88,8 @@ abstract class BaseSourcePagingSource(
         }
     }
 
-    override fun getRefreshKey(state: PagingState<Long, Manga>): Long? {
-        return state.anchorPosition?.let { anchorPosition ->
-            val anchorPage = state.closestPageToPosition(anchorPosition)
-            anchorPage?.prevKey ?: anchorPage?.nextKey
-        }
-    }
+    // Source APIs may keep sequential page cursors, so a new generation always starts at page one.
+    override fun getRefreshKey(state: PagingState<Long, Manga>): Long = 1L
 }
 
 class NoResultsException : Exception()

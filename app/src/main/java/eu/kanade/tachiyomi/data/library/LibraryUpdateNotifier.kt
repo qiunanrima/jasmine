@@ -54,13 +54,6 @@ class LibraryUpdateNotifier(
     }
 
     /**
-     * Pending intent of action that cancels the library update
-     */
-    private val cancelIntent by lazy {
-        NotificationReceiver.cancelLibraryUpdatePendingBroadcast(context)
-    }
-
-    /**
      * Bitmap of the app for notifications.
      */
     private val notificationBitmap by lazy {
@@ -71,6 +64,14 @@ class LibraryUpdateNotifier(
      * Cached progress notification to avoid creating a lot.
      */
     val progressNotificationBuilder by lazy {
+        createProgressNotificationBuilder(NotificationReceiver.cancelLibraryUpdatePendingBroadcast(context))
+    }
+
+    val metadataProgressNotificationBuilder by lazy {
+        createProgressNotificationBuilder(NotificationReceiver.cancelMetadataUpdatePendingBroadcast(context))
+    }
+
+    private fun createProgressNotificationBuilder(cancelIntent: PendingIntent) =
         context.notificationBuilder(Notifications.CHANNEL_LIBRARY_PROGRESS) {
             setContentTitle(context.stringResource(MR.strings.app_name))
             setSmallIcon(R.drawable.ic_refresh_24dp)
@@ -79,7 +80,6 @@ class LibraryUpdateNotifier(
             setOnlyAlertOnce(true)
             addAction(R.drawable.ic_close_24dp, context.stringResource(MR.strings.action_cancel), cancelIntent)
         }
-    }
 
     /**
      * Shows the notification containing the currently updating manga and the progress.
@@ -88,8 +88,9 @@ class LibraryUpdateNotifier(
      * @param current the current progress.
      * @param total the total progress.
      */
-    fun showProgressNotification(manga: List<Manga>, current: Int, total: Int) {
-        progressNotificationBuilder
+    fun showProgressNotification(manga: List<Manga>, current: Int, total: Int, metadata: Boolean = false) {
+        val builder = if (metadata) metadataProgressNotificationBuilder else progressNotificationBuilder
+        builder
             .setContentTitle(
                 context.stringResource(
                     MR.strings.notification_updating_progress,
@@ -99,12 +100,12 @@ class LibraryUpdateNotifier(
 
         if (!securityPreferences.hideNotificationContent.get()) {
             val updatingText = manga.joinToString("\n") { it.title.chop(40) }
-            progressNotificationBuilder.setStyle(NotificationCompat.BigTextStyle().bigText(updatingText))
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(updatingText))
         }
 
         context.notify(
-            Notifications.ID_LIBRARY_PROGRESS,
-            progressNotificationBuilder
+            if (metadata) Notifications.ID_METADATA_PROGRESS else Notifications.ID_LIBRARY_PROGRESS,
+            builder
                 .setProgress(total, current, false)
                 .build(),
         )
@@ -285,8 +286,10 @@ class LibraryUpdateNotifier(
     /**
      * Cancels the progress notification.
      */
-    fun cancelProgressNotification() {
-        context.cancelNotification(Notifications.ID_LIBRARY_PROGRESS)
+    fun cancelProgressNotification(metadata: Boolean = false) {
+        context.cancelNotification(
+            if (metadata) Notifications.ID_METADATA_PROGRESS else Notifications.ID_LIBRARY_PROGRESS,
+        )
     }
 
     private suspend fun getMangaIcon(manga: Manga): Bitmap? {

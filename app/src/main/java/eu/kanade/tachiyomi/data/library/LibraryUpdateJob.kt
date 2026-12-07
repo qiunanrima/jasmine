@@ -274,21 +274,24 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
                                     manga,
                                 ) {
                                     try {
-                                        val newChapters = updateManga(manga, fetchWindow)
-                                            .sortedByDescending { it.sourceOrder }
+                                        val (updatedManga, chapters) = updateManga(manga, fetchWindow)
+                                        val newChapters = chapters.sortedByDescending { it.sourceOrder }
 
                                         if (newChapters.isNotEmpty()) {
-                                            val chaptersToDownload = filterChaptersForDownload.await(manga, newChapters)
+                                            val chaptersToDownload = filterChaptersForDownload.await(
+                                                updatedManga,
+                                                newChapters,
+                                            )
 
                                             if (chaptersToDownload.isNotEmpty()) {
-                                                downloadChapters(manga, chaptersToDownload)
+                                                downloadChapters(updatedManga, chaptersToDownload)
                                                 hasDownloads.store(true)
                                             }
 
                                             libraryPreferences.newUpdatesCount.getAndSet { it + newChapters.size }
 
                                             // Convert to the manga that contains new chapters
-                                            newUpdates.add(manga to newChapters.toTypedArray())
+                                            newUpdates.add(updatedManga to newChapters.toTypedArray())
                                         }
                                     } catch (e: Throwable) {
                                         val errorMessage = when (e) {
@@ -339,9 +342,9 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
      * Updates the chapters for the given manga and adds them to the database.
      *
      * @param manga the manga to update.
-     * @return a pair of the inserted and removed chapters.
+     * @return the updated manga and its new chapters.
      */
-    private suspend fun updateManga(manga: Manga, fetchWindow: Pair<Long, Long>): List<Chapter> {
+    private suspend fun updateManga(manga: Manga, fetchWindow: Pair<Long, Long>): Pair<Manga, List<Chapter>> {
         val source = sourceManager.getOrStub(manga.source)
 
         val update = updateMangaFromRemote(
@@ -353,7 +356,7 @@ class LibraryUpdateJob(private val context: Context, workerParams: WorkerParamet
         )
             .getOrThrow()
 
-        return if (update.manga.favorite) update.newChapters else emptyList()
+        return update.manga to if (update.manga.favorite) update.newChapters else emptyList()
     }
 
     private suspend fun withUpdateNotification(

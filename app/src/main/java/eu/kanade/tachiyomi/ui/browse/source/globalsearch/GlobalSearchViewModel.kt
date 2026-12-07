@@ -16,7 +16,7 @@ import tachiyomi.domain.source.service.SourceManager
 @AssistedInject
 class GlobalSearchViewModel(
     @Assisted initialQuery: String,
-    @Assisted initialExtensionFilter: String?,
+    @Assisted private val initialExtensionFilter: String?,
     sourcePreferences: SourcePreferences,
     sourceManager: SourceManager,
     networkToLocalManga: NetworkToLocalManga,
@@ -39,18 +39,15 @@ class GlobalSearchViewModel(
     }
 
     init {
-        extensionFilter = initialExtensionFilter
-        if (initialQuery.isNotBlank() || !initialExtensionFilter.isNullOrBlank()) {
-            if (extensionFilter != null) {
-                // we're going to use custom extension filter instead
-                setSourceFilter(SourceFilter.All)
-            }
+        if (initialQuery.isNotBlank()) {
             search()
         }
     }
 
     override suspend fun getEnabledSources(): List<Source> {
         return super.getEnabledSources()
+            // Built-in sources have stable IDs, but no extension package mapping.
+            .filter { initialExtensionFilter.isNullOrBlank() || initialExtensionFilter.toLongOrNull() == it.id }
             .filter { state.value.sourceFilter != SourceFilter.PinnedOnly || "${it.id}" in pinnedSources }
     }
 }

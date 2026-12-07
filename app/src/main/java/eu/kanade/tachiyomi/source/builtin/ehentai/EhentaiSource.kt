@@ -17,6 +17,7 @@ import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.source.MangaUrlIdentitySource
 import eu.kanade.tachiyomi.source.builtin.base.AlignedComment
 import eu.kanade.tachiyomi.source.builtin.base.AlignedCommentPage
 import eu.kanade.tachiyomi.source.builtin.base.AlignedPageResult
@@ -27,14 +28,16 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
 
@@ -46,7 +49,7 @@ import org.jsoup.Jsoup
 @SingleIn(AppScope::class)
 class EhentaiSource(
     private val context: Context,
-) : BaseAlignedMangaSource() {
+) : BaseAlignedMangaSource(), MangaUrlIdentitySource {
 
     override val name: String = "E-Hentai"
     override val lang: String = "all"
@@ -63,14 +66,14 @@ class EhentaiSource(
         }
 
     @Volatile
-    private var _ehClient: EhClient? = null
+    private var cachedEhClient: EhClient? = null
 
     private val tagTranslation by lazy { EhTagTranslation(context, network.client) }
 
     private fun getClient(): EhClient {
-        _ehClient?.let { return it }
+        cachedEhClient?.let { return it }
         synchronized(this) {
-            _ehClient?.let { return it }
+            cachedEhClient?.let { return it }
             val prefs = getSourcePreferences()
             val cookie = prefs.getString(PREF_KEY_COOKIE, null)
             val proxyHost = prefs.getString(PREF_KEY_PROXY_HOST, null)?.trim()?.takeIf { it.isNotEmpty() }
@@ -94,7 +97,7 @@ class EhentaiSource(
             }
 
             val client = EhClient(config, baseOkHttpClient)
-            _ehClient = client
+            cachedEhClient = client
             return client
         }
     }
@@ -120,39 +123,43 @@ class EhentaiSource(
     override val supportsFavorites: Boolean
         get() = isUserLoggedIn
 
+    private val favoritesMutex = Mutex()
+    private val favoritesCursors = mutableMapOf<Int, String>()
+    private var favoritesScope: String? = null
+
     override suspend fun fetchFavoriteComics(page: Int): AlignedPageResult = withContext(Dispatchers.IO) {
+        favoritesMutex.withLock { fetchFavoritesPage(page.coerceAtLeast(1)) }
+    }
+
+    private fun fetchFavoritesPage(page: Int): AlignedPageResult {
         check(isUserLoggedIn) { "E-Hentai favorites require login" }
-        val pageIndex = (page - 1).coerceAtLeast(0)
-        val url = "${getClient().getEffectiveBaseUrl()}favorites.php?favcat=-1&page=$pageIndex"
-        val html = client.newCall(GET(url, headers)).execute().use { response ->
-            check(response.isSuccessful) { "Failed to fetch E-Hentai favorites: HTTP ${response.code}" }
-            response.body.string()
+        val base = getClient().getEffectiveBaseUrl()
+        val scope = base + getSourcePreferences().getString(PREF_KEY_COOKIE, null)
+        if (favoritesScope != scope || page == 1) {
+            favoritesCursors.clear()
+            favoritesScope = scope
         }
-        val doc = Jsoup.parse(html)
-        check(doc.selectFirst("#loginform, form[action*='login']") == null) { "E-Hentai login expired" }
-        val mangas = doc.select("table.itg.gltc tr, div.gl1t, table.itg.glte tr, table.itg.gltm tr")
-            .mapNotNull { row ->
-                val link = row.selectFirst("a[href*='/g/']") ?: return@mapNotNull null
-                val href = link.attr("href").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                val title = row.selectFirst(".glink")?.text()?.trim()
-                    ?.takeIf { it.isNotBlank() } ?: link.text().trim().ifBlank { return@mapNotNull null }
-                val image = row.selectFirst("img")?.let { it.attr("data-src").ifBlank { it.attr("src") } }
-                SManga.create().apply {
-                    this.url = href
-                    this.title = title
-                    thumbnail_url = image
-                    status = SManga.COMPLETED
-                }
-            }
-        val hasNext = doc.selectFirst("a#dnext") != null
-        AlignedPageResult(mangas.distinctBy { it.url }, hasNext)
+        if (page > 1 && page !in favoritesCursors) {
+            val previous = fetchFavoritesPage(page - 1)
+            if (!previous.hasNextPage) return AlignedPageResult(emptyList(), false)
+        }
+        val url = if (page == 1) "${base}favorites.php?favcat=-1" else checkNotNull(favoritesCursors[page])
+        val parsed = getClient().rawHttpClient.newCall(GET(url, headers)).execute().use { response ->
+            check(response.isSuccessful) { "Failed to fetch E-Hentai favorites: HTTP ${response.code}" }
+            parseEhFavoritesPage(response.body.string(), response.request.url.toString())
+        }
+        favoritesCursors.keys.removeAll { it > page }
+        parsed.nextUrl?.let { favoritesCursors[page + 1] = it }
+        return AlignedPageResult(parsed.mangas, parsed.nextUrl != null)
     }
 
     override suspend fun addFavoriteComic(comicId: String): Result<Unit> = updateRemoteFavorite(comicId, 0)
 
     override suspend fun removeFavoriteComic(comicId: String): Result<Unit> = updateRemoteFavorite(comicId, -1)
 
-    private suspend fun updateRemoteFavorite(comicId: String, category: Int): Result<Unit> = withContext(Dispatchers.IO) {
+    private suspend fun updateRemoteFavorite(comicId: String, category: Int): Result<Unit> = withContext(
+        Dispatchers.IO,
+    ) {
         runCatching {
             check(isUserLoggedIn) { "E-Hentai favorites require login" }
             val (gid, token) = getClient().parseComicId(extractComicId(comicId))
@@ -164,7 +171,7 @@ class EhentaiSource(
                 .add("submit", "Apply Changes")
                 .add("update", "1")
                 .build()
-            client.newCall(
+            getClient().rawHttpClient.newCall(
                 Request.Builder().url(url).post(form).header("Referer", url).build(),
             ).execute().use { response ->
                 check(response.isSuccessful) { "E-Hentai favorite update failed: HTTP ${response.code}" }
@@ -192,7 +199,7 @@ class EhentaiSource(
         getSourcePreferences().edit()
             .remove(PREF_KEY_COOKIE)
             .apply()
-        _ehClient?.updateCookie(null)
+        cachedEhClient?.updateCookie(null)
         val manager = CookieManager.getInstance()
         for (url in listOf("https://forums.e-hentai.org", "https://e-hentai.org", "https://exhentai.org")) {
             val existingCookies = manager.getCookie(url).orEmpty()
@@ -212,13 +219,16 @@ class EhentaiSource(
 
     private fun hasAuthCookies(cookie: String): Boolean {
         val values = cookie.split(';').associate { it.trim().substringBefore('=') to it.trim().substringAfter('=', "") }
-        return values["ipb_member_id"]?.toLongOrNull()?.let { it > 0 } == true && !values["ipb_pass_hash"].isNullOrBlank()
+        return values["ipb_member_id"]?.toLongOrNull()?.let { it > 0 } == true &&
+            !values["ipb_pass_hash"].isNullOrBlank()
     }
 
     private fun validateAndSaveCookie(cookie: String) {
         require(hasAuthCookies(cookie)) { "Cookie 缺少有效的 ipb_member_id 或 ipb_pass_hash" }
         val validationClient = network.client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
-        validationClient.newCall(GET("https://forums.e-hentai.org/", headersBuilder().set("Cookie", cookie).build())).execute().use {
+        validationClient.newCall(
+            GET("https://forums.e-hentai.org/", headersBuilder().set("Cookie", cookie).build()),
+        ).execute().use {
             check(it.isSuccessful && Jsoup.parse(it.body.string()).selectFirst("#userlinks p.home b a") != null) {
                 "Cookie 验证失败，请重新登录"
             }
@@ -229,14 +239,17 @@ class EhentaiSource(
     private fun persistCookie(cookie: String) {
         require(hasAuthCookies(cookie)) { "Cookie 缺少有效的 ipb_member_id 或 ipb_pass_hash" }
         getSourcePreferences().edit().putString(PREF_KEY_COOKIE, cookie).apply()
-        _ehClient?.updateCookie(cookie)
+        cachedEhClient?.updateCookie(cookie)
         val manager = CookieManager.getInstance()
         cookie.split(';').forEach { part ->
             val name = part.substringBefore('=').trim()
             if (name in listOf("ipb_member_id", "ipb_pass_hash", "igneous", "star")) {
                 for (domain in listOf(".e-hentai.org", ".exhentai.org")) {
                     if (name == "igneous" && domain != ".exhentai.org") continue
-                    manager.setCookie("https://${domain.removePrefix(".")}", "${part.trim()}; Domain=$domain; Path=/; Secure")
+                    manager.setCookie(
+                        "https://${domain.removePrefix(".")}",
+                        "${part.trim()}; Domain=$domain; Path=/; Secure",
+                    )
                 }
             }
         }
@@ -252,7 +265,11 @@ class EhentaiSource(
             manager.getCookie(url).orEmpty().split(';').forEach {
                 val name = it.substringBefore('=').trim()
                 val value = it.substringAfter('=', "").trim()
-                if (name in listOf("ipb_member_id", "ipb_pass_hash", "igneous", "star") && value.isNotBlank() && (name != "igneous" || url.contains("exhentai.org"))) cookies[name] = value
+                if (name in listOf("ipb_member_id", "ipb_pass_hash", "igneous", "star") && value.isNotBlank() &&
+                    (name != "igneous" || url.contains("exhentai.org"))
+                ) {
+                    cookies[name] = value
+                }
             }
         }
         val cookie = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
@@ -276,7 +293,11 @@ class EhentaiSource(
         parseSearchResponse(res)
     }
 
-    override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult = withContext(Dispatchers.IO) {
+    override suspend fun fetchSearchComics(
+        page: Int,
+        query: String,
+        filters: FilterList,
+    ): AlignedPageResult = withContext(Dispatchers.IO) {
         val builder = EhQuery.builder().page(page)
 
         for (filter in filters) {
@@ -426,7 +447,7 @@ class EhentaiSource(
     @Deprecated("Inherited from HttpSource")
     override fun imageUrlParse(response: okhttp3.Response): String {
         val html = response.body.string()
-        return EhParser.parseViewerImageUrl(html)
+        return EhParser.parseViewerImageUrl(html, response.request.url.toString())
             ?: throw Exception("未能从阅读器页面解析到大图地址")
     }
 
@@ -439,6 +460,8 @@ class EhentaiSource(
             else -> clean.substringAfterLast('/')
         }
     }
+
+    override fun canonicalMangaUrl(url: String): String? = canonicalEhGalleryUrl(url)
 
     override fun getMangaUrl(manga: SManga): String {
         if (!EhConfig(baseUrl = baseUrl).isDirectSite()) return super.getMangaUrl(manga)
@@ -461,7 +484,7 @@ class EhentaiSource(
             summary = "%s"
             dialogTitle = "输入 E-Hentai 官方站或自建 API 服务端地址"
             setOnPreferenceChangeListener { _, _ ->
-                _ehClient = null
+                cachedEhClient = null
                 true
             }
         }
@@ -471,7 +494,7 @@ class EhentaiSource(
             summary = "如 ipb_member_id=...; ipb_pass_hash=...; igneous=..."
             dialogTitle = "输入 Cookie"
             setOnPreferenceChangeListener { _, newValue ->
-                _ehClient?.updateCookie(newValue?.toString())
+                cachedEhClient?.updateCookie(newValue?.toString())
                 true
             }
         }
@@ -489,7 +512,7 @@ class EhentaiSource(
             setDefaultValue("75")
             summary = "%s"
             setOnPreferenceChangeListener { _, _ ->
-                _ehClient = null
+                cachedEhClient = null
                 true
             }
         }
@@ -501,7 +524,7 @@ class EhentaiSource(
             setDefaultValue("1280")
             summary = "%s"
             setOnPreferenceChangeListener { _, _ ->
-                _ehClient = null
+                cachedEhClient = null
                 true
             }
         }
@@ -511,7 +534,7 @@ class EhentaiSource(
             summary = "如果直连无法访问，可配置本地代理（如 127.0.0.1）"
             dialogTitle = "输入代理 IP"
             setOnPreferenceChangeListener { _, _ ->
-                _ehClient = null
+                cachedEhClient = null
                 true
             }
         }
@@ -521,7 +544,7 @@ class EhentaiSource(
             summary = "代理端口（如 7890）"
             dialogTitle = "输入代理端口"
             setOnPreferenceChangeListener { _, _ ->
-                _ehClient = null
+                cachedEhClient = null
                 true
             }
         }

@@ -1,7 +1,12 @@
 package eu.kanade.presentation.manga.components
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -33,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toDrawable
 import androidx.core.view.updatePadding
 import coil3.asDrawable
@@ -45,6 +51,7 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.DropdownMenu
 import eu.kanade.presentation.manga.EditCoverAction
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
+import eu.kanade.tachiyomi.util.system.toast
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Close
 import mihon.icons.materialsymbols.rounded.Edit
@@ -67,6 +74,14 @@ fun MangaCoverDialog(
     onDismissRequest: () -> Unit,
 ) {
     val view = LocalView.current
+    val context = LocalContext.current
+    val savePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            onSaveClick()
+        } else {
+            context.toast(MR.strings.missing_storage_permission)
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -105,7 +120,19 @@ fun MangaCoverDialog(
                                 AppBar.Action(
                                     title = stringResource(MR.strings.action_save),
                                     icon = MaterialSymbols.Rounded.Save,
-                                    onClick = onSaveClick,
+                                    onClick = {
+                                        if (
+                                            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                            ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            savePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                        } else {
+                                            onSaveClick()
+                                        }
+                                    },
                                 ),
                             ),
                         )

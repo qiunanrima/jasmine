@@ -56,7 +56,10 @@ class Suwayomi(id: Long) : BaseTracker(id, "Suwayomi"), EnhancedTracker {
             }
         }
 
-        return api.updateProgress(track, getPrefTrackerDelete())
+        val updated = api.updateProgress(track, getPrefTrackerDelete())
+        track.copyPersonalFrom(updated)
+        track.total_chapters = updated.total_chapters
+        return track
     }
 
     override suspend fun bind(track: Track, hasReadChapters: Boolean): Track {
@@ -96,7 +99,7 @@ class Suwayomi(id: Long) : BaseTracker(id, "Suwayomi"), EnhancedTracker {
 
     override fun migrateTrack(track: DomainTrack, manga: DomainManga, newSource: Source): DomainTrack? =
         if (accept(newSource)) {
-            track.copy(remoteUrl = manga.url)
+            track.copy(remoteUrl = manga.url, remoteId = manga.url.getMangaId())
         } else {
             null
         }

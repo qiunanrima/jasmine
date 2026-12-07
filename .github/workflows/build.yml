@@ -20,6 +20,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  ORG_GRADLE_PROJECT_apiSourcesDir: ${{ github.workspace }}/_api
+  ORG_GRADLE_PROJECT_updateRepository: ${{ github.repository }}
+
 jobs:
   build:
     name: Build & Test App
@@ -33,10 +37,18 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
 
+      - name: Checkout API sources
+        uses: ./.github/actions/checkout-apis
+
+      - name: Test API overlay tooling
+        run: python3 -m unittest discover -s api/patches -p 'test_*.py' -v
+
       - name: Set up JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
         with:
-          java-version-file: .github/.java-version
+          java-version: |
+            17
+            21
           distribution: temurin
 
       - name: Set up Gradle
@@ -51,15 +63,32 @@ jobs:
         id: unit_tests
         run: ./gradlew testDebugUnitTest
 
+      - name: Run API offline regressions
+        id: api_tests
+        run: >-
+          ./gradlew -I gradle/api-regression.init.gradle
+          :PicACG-Api-Java:test :CT-Api-Java:test :Ehentai-api-Java:test
+          :JMComic-Api-Java:jmcomic-core:test
+          :JMComic-Api-Java:jmcomic-core:checkAndroidImageBoundary
+
+      - name: Run E-Hentai Python regressions
+        run: |
+          python3 -m venv "$RUNNER_TEMP/eh-tests"
+          "$RUNNER_TEMP/eh-tests/bin/pip" install -r api/patches/eh-test-requirements.txt
+          cd _api/Ehentai-api-Java
+          "$RUNNER_TEMP/eh-tests/bin/python" -m unittest discover -s tests -v
+
       - name: Verify SQLDelight migrations
         run: ./gradlew verifySqlDelightMigration
 
       - name: Upload test report
-        if: steps.unit_tests.outcome == 'failure'
+        if: failure() && (steps.unit_tests.outcome == 'failure' || steps.api_tests.outcome == 'failure')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: test-report-${{ github.sha }}
-          path: app/build/reports/tests/testDebugUnitTest
+          path: |
+            **/build/reports/tests/
+            _api/**/build/reports/tests/
 
       - name: Build app
         run: ./gradlew assembleRelease -Pdist=ci

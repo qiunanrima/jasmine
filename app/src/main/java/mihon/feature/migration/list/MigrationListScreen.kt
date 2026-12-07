@@ -17,6 +17,7 @@ import eu.kanade.tachiyomi.util.system.toast
 import mihon.feature.migration.list.components.MigrationExitDialog
 import mihon.feature.migration.list.components.MigrationMangaDialog
 import mihon.feature.migration.list.components.MigrationProgressDialog
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 
 class MigrationListScreen(private val mangaIds: Collection<Long>, private val extraSearchQuery: String?) : Screen() {
@@ -52,6 +53,11 @@ class MigrationListScreen(private val mangaIds: Collection<Long>, private val ex
         LaunchedEffect(viewModel) {
             viewModel.navigateBackEvent.collect {
                 navigator.pop()
+            }
+        }
+        LaunchedEffect(viewModel) {
+            viewModel.migrationErrorEvent.collect {
+                context.toast(it.message ?: context.stringResource(MR.strings.unknown_error), Toast.LENGTH_LONG)
             }
         }
         MigrationListScreenContent(

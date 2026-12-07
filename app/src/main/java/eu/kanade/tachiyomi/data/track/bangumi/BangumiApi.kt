@@ -138,6 +138,7 @@ class BangumiApi(
                             track.last_chapter_read = it.epStatus?.toDouble() ?: 0.0
                             track.score = it.rate?.toDouble() ?: 0.0
                             track.total_chapters = it.subject?.eps?.toLong() ?: 0L
+                            track.private = it.private
                             track
                         }
                 } catch (e: HttpException) {

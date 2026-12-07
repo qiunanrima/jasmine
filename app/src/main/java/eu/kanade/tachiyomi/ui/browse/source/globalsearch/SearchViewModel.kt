@@ -49,14 +49,18 @@ abstract class SearchViewModel(
     private val coroutineDispatcher = Executors.newFixedThreadPool(5).asCoroutineDispatcher()
     private var searchJob: Job? = null
 
+    override fun onCleared() {
+        searchJob?.cancel()
+        coroutineDispatcher.close()
+        super.onCleared()
+    }
+
     private val enabledLanguages = sourcePreferences.enabledLanguages.get()
     private val disabledSources = sourcePreferences.disabledSources.get()
     protected val pinnedSources = sourcePreferences.pinnedSources.get()
 
     private var lastQuery: String? = null
     private var lastSourceFilter: SourceFilter? = null
-
-    protected var extensionFilter: String? = null
 
     open val sortComparator = { map: Map<Source, SearchItemResult> ->
         compareBy<Source>(
@@ -76,7 +80,8 @@ abstract class SearchViewModel(
 
     @Composable
     fun getManga(initialManga: Manga): androidx.compose.runtime.State<Manga> {
-        return produceState(initialValue = initialManga) {
+        return produceState(initialValue = initialManga, key1 = initialManga.source, key2 = initialManga.url) {
+            value = initialManga
             getManga.subscribe(initialManga.url, initialManga.source)
                 .filterNotNull()
                 .collectLatest { manga ->
@@ -113,14 +118,14 @@ abstract class SearchViewModel(
         preferences.globalSearchFilterState.toggle()
     }
 
-    fun search() {
+    fun search(forceRefresh: Boolean = false) {
         val query = state.value.searchQuery
         val sourceFilter = state.value.sourceFilter
 
         if (query.isNullOrBlank()) return
 
         val sameQuery = this.lastQuery == query
-        if (sameQuery && this.lastSourceFilter == sourceFilter) return
+        if (!forceRefresh && sameQuery && this.lastSourceFilter == sourceFilter) return
 
         this.lastQuery = query
         this.lastSourceFilter = sourceFilter
@@ -131,7 +136,7 @@ abstract class SearchViewModel(
             val sources = getSelectedSources()
 
             // Reuse previous results if possible
-            if (sameQuery) {
+            if (sameQuery && !forceRefresh) {
                 val existingResults = state.value.items
                 updateItems(
                     sources
@@ -185,7 +190,10 @@ abstract class SearchViewModel(
     }
 
     private fun updateItem(source: Source, result: SearchItemResult) {
-        updateItems(state.value.items + (source to result))
+        state.update {
+            val items = it.items + (source to result)
+            it.copy(items = items.toSortedMap(sortComparator(items)))
+        }
     }
 
     fun setMigrateDialog(currentId: Long, target: Manga) {

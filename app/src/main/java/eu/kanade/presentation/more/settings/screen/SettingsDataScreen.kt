@@ -53,7 +53,7 @@ import eu.kanade.tachiyomi.data.export.LibraryExporter.ExportOptions
 import eu.kanade.tachiyomi.util.system.DeviceUtil
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.workManager
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.app.di.appGraph
@@ -351,17 +351,20 @@ object SettingsDataScreen : SearchableSettings {
         ) { uri ->
             uri?.let {
                 scope.launch {
-                    LibraryExporter.exportToCsv(
-                        context = context,
-                        uri = it,
-                        favorites = favorites,
-                        options = exportOptions,
-                        onExportComplete = {
-                            scope.launch(Dispatchers.Main) {
-                                context.toast(MR.strings.library_exported)
-                            }
-                        },
-                    )
+                    try {
+                        LibraryExporter.exportToCsv(
+                            context = context,
+                            uri = it,
+                            favorites = favorites,
+                            options = exportOptions,
+                        )
+                        context.toast(MR.strings.library_exported)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logcat(LogPriority.ERROR, e) { "Failed to export library CSV" }
+                        context.toast(e.message ?: context.stringResource(MR.strings.unknown_error))
+                    }
                 }
             }
         }

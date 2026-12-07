@@ -49,3 +49,14 @@ fun DbTrack.toDomainTrack(idRequired: Boolean = true): Track? {
         private = private,
     )
 }
+
+/** Tracker responses can contain only personal fields, without local association IDs. */
+fun DbTrack.toDomainTrack(original: Track): Track = original.copy(
+    lastChapterRead = last_chapter_read,
+    score = score,
+    status = status,
+    startDate = started_reading_date,
+    finishDate = finished_reading_date,
+    private = private,
+    libraryId = library_id ?: original.libraryId,
+)

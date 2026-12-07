@@ -148,6 +148,10 @@ class ReaderViewModel(
     private val eventChannel = Channel<Event>()
     val eventFlow = eventChannel.receiveAsFlow()
 
+    private val progressWriter = ReaderProgressWriter(viewModelScope) { update ->
+        withIOContext { updateChapter.awaitOrThrow(update) }
+    }
+
     /**
      * The manga loaded in the reader. It can be null when instantiated for a short time.
      */
@@ -188,7 +192,10 @@ class ReaderViewModel(
      */
     private var chapterReadStartTime: Long? = null
 
-    private var chapterToDownload: Download? = null
+    private val pausedDownloads = linkedMapOf<Long, Download>()
+
+    // Retained with the view model while the permission dialog recreates the activity.
+    internal var pendingImageSave: ReaderPage? = null
 
     private val unfilteredChapterList by lazy {
         val manga = manga!!
@@ -295,12 +302,15 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        progressWriter.close {
+            val downloads = synchronized(pausedDownloads) {
+                pausedDownloads.values.toList().also { pausedDownloads.clear() }
+            }
+            if (downloads.isNotEmpty()) downloadManager.addDownloadsToStartOfQueue(downloads)
+        }
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
             currentChapters.unref()
-            chapterToDownload?.let {
-                downloadManager.addDownloadsToStartOfQueue(listOf(it))
-            }
         }
     }
 
@@ -356,12 +366,19 @@ class ReaderViewModel(
         )
 
         withUIContext {
+            if (getCurrentChapter() != null && getCurrentChapter() != chapter) {
+                val history = takeHistoryUpdate()
+                restartReadTimer()
+                if (history != null) {
+                    viewModelScope.launchNonCancellable { upsertHistory.await(history) }
+                }
+            }
+            cancelQueuedDownloads(newChapters.currChapter)
             mutableState.update {
                 // Add new references first to avoid unnecessary recycling
                 newChapters.ref()
                 it.viewerChapters?.unref()
 
-                chapterToDownload = cancelQueuedDownloads(newChapters.currChapter)
                 it.copy(
                     viewerChapters = newChapters,
                     bookmarked = newChapters.currChapter.chapter.bookmark,
@@ -381,9 +398,6 @@ class ReaderViewModel(
         viewModelScope.launchIO {
             logcat { "Loading ${chapter.chapter.url}" }
 
-            updateHistory()
-            restartReadTimer()
-
             try {
                 loadChapter(loader, chapter)
             } catch (e: Throwable) {
@@ -398,8 +412,9 @@ class ReaderViewModel(
     /**
      * Called when the user is going to load the prev/next chapter through the toolbar buttons.
      */
-    private suspend fun loadAdjacent(chapter: ReaderChapter) {
-        val loader = loader ?: return
+    private suspend fun loadAdjacent(chapter: ReaderChapter): Boolean {
+        val loader = loader ?: return false
+        if (state.value.isLoadingAdjacentChapter) return false
 
         logcat { "Loading adjacent ${chapter.chapter.url}" }
 
@@ -408,11 +423,13 @@ class ReaderViewModel(
             withIOContext {
                 loadChapter(loader, chapter)
             }
+            return true
         } catch (e: Throwable) {
             if (e is CancellationException) {
                 throw e
             }
             logcat(LogPriority.ERROR, e)
+            return false
         } finally {
             mutableState.update { it.copy(isLoadingAdjacentChapter = false) }
         }
@@ -481,9 +498,7 @@ class ReaderViewModel(
         val pages = selectedChapter.pages ?: return
 
         // Save last page read and mark as read if needed
-        viewModelScope.launchNonCancellable {
-            updateChapterProgress(selectedChapter, page)
-        }
+        updateChapterProgress(selectedChapter, page)
 
         if (selectedChapter != getCurrentChapter()) {
             logcat { "Setting ${selectedChapter.chapter.url} as active" }
@@ -535,9 +550,10 @@ class ReaderViewModel(
      * Removes [currentChapter] from download queue
      * if setting is enabled and [currentChapter] is queued for download
      */
-    private fun cancelQueuedDownloads(currentChapter: ReaderChapter): Download? {
-        return downloadManager.getQueuedDownloadOrNull(currentChapter.chapter.id!!)?.also {
+    private fun cancelQueuedDownloads(currentChapter: ReaderChapter) {
+        downloadManager.getQueuedDownloadOrNull(currentChapter.chapter.id!!)?.let {
             downloadManager.cancelQueuedDownloads(listOf(it))
+            synchronized(pausedDownloads) { pausedDownloads[currentChapter.chapter.id!!] = it }
         }
     }
 
@@ -554,9 +570,6 @@ class ReaderViewModel(
         val currentChapterPosition = chapterList.indexOf(currentChapter)
         val chapterToDelete = chapterList.getOrNull(currentChapterPosition - removeAfterReadSlots)
 
-        // If chapter is completely read, no need to download it
-        chapterToDownload = null
-
         if (chapterToDelete != null) {
             enqueueDeleteReadChapters(chapterToDelete)
         }
@@ -566,7 +579,7 @@ class ReaderViewModel(
      * Saves the chapter progress (last read page and whether it's read)
      * if incognito mode isn't on.
      */
-    private suspend fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
+    private fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
         val pageIndex = page.index
 
         mutableState.update {
@@ -578,22 +591,23 @@ class ReaderViewModel(
         if (!incognitoMode && page.status !is Page.State.Error) {
             readerChapter.chapter.last_page_read = pageIndex
 
-            if (readerChapter.pages?.lastIndex == pageIndex) {
-                updateChapterProgressOnComplete(readerChapter)
-            }
+            val completed = readerChapter.pages?.lastIndex == pageIndex
+            if (completed) readerChapter.chapter.read = true
 
-            updateChapter.await(
+            progressWriter.enqueue(
                 ChapterUpdate(
                     id = readerChapter.chapter.id!!,
                     read = readerChapter.chapter.read,
                     lastPageRead = readerChapter.chapter.last_page_read.toLong(),
                 ),
-            )
+            ) {
+                if (completed) withIOContext { updateChapterProgressOnComplete(readerChapter) }
+            }
         }
     }
 
     private suspend fun updateChapterProgressOnComplete(readerChapter: ReaderChapter) {
-        readerChapter.chapter.read = true
+        synchronized(pausedDownloads) { pausedDownloads.remove(readerChapter.chapter.id!!) }
         updateTrackChapterRead(readerChapter)
         deleteChapterIfNeeded(readerChapter)
 
@@ -624,32 +638,34 @@ class ReaderViewModel(
      * Saves the chapter last read history if incognito mode isn't on.
      */
     suspend fun updateHistory() {
-        getCurrentChapter()?.let { readerChapter ->
-            if (incognitoMode) return@let
+        val history = withUIContext { takeHistoryUpdate() } ?: return
+        withIOContext { upsertHistory.await(history) }
+    }
 
-            val chapterId = readerChapter.chapter.id!!
-            val endTime = Date()
-            val sessionReadDuration = chapterReadStartTime?.let { endTime.time - it } ?: 0
-
-            upsertHistory.await(HistoryUpdate(chapterId, endTime, sessionReadDuration))
-            chapterReadStartTime = null
-        }
+    private fun takeHistoryUpdate(): HistoryUpdate? {
+        val readerChapter = getCurrentChapter() ?: return null
+        val endTime = Date()
+        val sessionReadDuration = chapterReadStartTime?.let { endTime.time - it } ?: 0
+        // Consume the old timer before any database suspension can overlap a chapter switch.
+        chapterReadStartTime = null
+        if (incognitoMode) return null
+        return HistoryUpdate(readerChapter.chapter.id!!, endTime, sessionReadDuration)
     }
 
     /**
      * Called from the activity to load and set the next chapter as active.
      */
-    suspend fun loadNextChapter() {
-        val nextChapter = state.value.viewerChapters?.nextChapter ?: return
-        loadAdjacent(nextChapter)
+    suspend fun loadNextChapter(): Boolean {
+        val nextChapter = state.value.viewerChapters?.nextChapter ?: return false
+        return loadAdjacent(nextChapter)
     }
 
     /**
      * Called from the activity to load and set the previous chapter as active.
      */
-    suspend fun loadPreviousChapter() {
-        val prevChapter = state.value.viewerChapters?.prevChapter ?: return
-        loadAdjacent(prevChapter)
+    suspend fun loadPreviousChapter(): Boolean {
+        val prevChapter = state.value.viewerChapters?.prevChapter ?: return false
+        return loadAdjacent(prevChapter)
     }
 
     /**
@@ -830,9 +846,8 @@ class ReaderViewModel(
      * Saves the image of the selected page on the pictures directory and notifies the UI of the result.
      * There's also a notification to allow sharing the image somewhere else or deleting it.
      */
-    fun saveImage() {
-        val page = (state.value.dialog as? Dialog.PageActions)?.page
-        if (page?.status != Page.State.Ready) return
+    fun saveImage(page: ReaderPage) {
+        if (page.status != Page.State.Ready) return
         val manga = manga ?: return
 
         val notifier = SaveImageNotifier(context)
@@ -886,8 +901,8 @@ class ReaderViewModel(
 
         val filename = generateFilename(manga, page)
 
-        try {
-            viewModelScope.launchNonCancellable {
+        viewModelScope.launchNonCancellable {
+            try {
                 destDir.deleteRecursively()
                 val uri = imageSaver.save(
                     image = Image.Page(
@@ -897,9 +912,11 @@ class ReaderViewModel(
                     ),
                 )
                 eventChannel.send(if (copyToClipboard) Event.CopyImage(uri) else Event.ShareImage(uri, page))
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.ERROR, e)
+                eventChannel.send(Event.SavedImage(SaveImageResult.Error(e)))
             }
-        } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
         }
     }
 

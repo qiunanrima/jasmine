@@ -30,11 +30,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import cafe.adriel.voyager.navigator.LocalNavigator
+import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.builtin.ehentai.EhentaiSource
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.VisibilityOff
@@ -119,7 +119,11 @@ fun AlignedSourceLoginDialog(
                     label = { Text(if (isEh) "ipb_pass_hash" else "密码") },
                     singleLine = true,
                     enabled = !isLoading,
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    visualTransformation = if (passwordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
                         IconButton(onClick = { passwordVisible = !passwordVisible }) {
@@ -152,7 +156,9 @@ fun AlignedSourceLoginDialog(
         },
         confirmButton = {
             Button(
-                enabled = !isLoading && account.isNotBlank() && (password.isNotBlank() || (isEh && account.contains("ipb_pass_hash="))),
+                enabled =
+                !isLoading && account.isNotBlank() &&
+                    (password.isNotBlank() || (isEh && account.contains("ipb_pass_hash="))),
                 onClick = {
                     scope.launch {
                         isLoading = true
@@ -168,7 +174,15 @@ fun AlignedSourceLoginDialog(
                     }
                 },
             ) {
-                Text(if (isEh) "验证 Cookie" else if (source.isUserLoggedIn) "切换账号" else "登录")
+                Text(
+                    if (isEh) {
+                        "验证 Cookie"
+                    } else if (source.isUserLoggedIn) {
+                        "切换账号"
+                    } else {
+                        "登录"
+                    },
+                )
             }
         },
         dismissButton = {

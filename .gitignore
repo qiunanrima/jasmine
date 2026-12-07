@@ -15,3 +15,5 @@ local.properties
 
 # macOS specific files
 .DS_Store
+/_api/
+__pycache__/

@@ -30,23 +30,23 @@ class GetApplicationRelease(
         versionName: String,
         versionTag: String,
     ): Boolean {
-        // Removes prefixes like "r" or "v"
-        val newVersion = versionTag.replace("[^\\d.]".toRegex(), "")
         return if (isNightly) {
-            // Nightly builds: based on releases in "mihonapp/mihon-preview" repo
-            // tagged as something like "r1234"
-            newVersion.toInt() > commitCount
+            // Forks can publish both channels in the same repository.
+            val nightlyVersion = Regex("r([0-9]+)").matchEntire(versionTag)
+                ?.groupValues?.get(1)?.toIntOrNull() ?: return false
+            nightlyVersion > commitCount
         } else {
-            // Release builds: based on releases in "mihonapp/mihon" repo
-            // tagged as something like "v0.1.2"
+            if (versionTag.startsWith("r")) return false
+            val newVersion = versionTag.replace("[^\\d.]".toRegex(), "")
             val oldVersion = versionName.replace("[^\\d.]".toRegex(), "")
 
             val newSemVer = newVersion.split(".").map { it.toInt() }
             val oldSemVer = oldVersion.split(".").map { it.toInt() }
 
-            oldSemVer.mapIndexed { index, i ->
-                if (newSemVer[index] > i) {
-                    return true
+            repeat(maxOf(newSemVer.size, oldSemVer.size)) { index ->
+                val comparison = (newSemVer.getOrNull(index) ?: 0).compareTo(oldSemVer.getOrNull(index) ?: 0)
+                if (comparison != 0) {
+                    return comparison > 0
                 }
             }
 

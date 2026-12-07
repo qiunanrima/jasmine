@@ -5,6 +5,7 @@ import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import tachiyomi.domain.manga.model.Manga
+import java.io.IOException
 
 object LibraryExporter {
 
@@ -19,14 +20,14 @@ object LibraryExporter {
         uri: Uri,
         favorites: List<Manga>,
         options: ExportOptions,
-        onExportComplete: () -> Unit,
     ) {
         withContext(Dispatchers.IO) {
-            context.contentResolver.openOutputStream(uri)?.use { outputStream ->
+            val outputStream = context.contentResolver.openOutputStream(uri)
+                ?: throw IOException("Unable to open CSV export destination")
+            outputStream.use {
                 val csvData = generateCsvData(favorites, options)
-                outputStream.write(csvData.toByteArray())
+                it.write(csvData.toByteArray())
             }
-            onExportComplete()
         }
     }
 

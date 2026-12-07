@@ -37,22 +37,17 @@ class GetNextChapters(
         fromChapterId: Long,
         onlyUnread: Boolean = true,
     ): List<Chapter> {
-        val chapters = await(mangaId, onlyUnread)
+        val manga = getManga.await(mangaId) ?: return emptyList()
+        // Locate the cursor before either scanlator or read-state filtering can hide it.
+        val chapters = getChaptersByMangaId.await(mangaId, applyScanlatorFilter = false)
+            .sortedWith(getChapterSort(manga, sortDescending = false))
+        val visibleIds = getChaptersByMangaId.await(mangaId, applyScanlatorFilter = true)
+            .mapTo(mutableSetOf()) { it.id }
         val currChapterIndex = chapters.indexOfFirst { it.id == fromChapterId }
-        val nextChapters = chapters.subList(max(0, currChapterIndex), chapters.size)
-
-        if (onlyUnread) {
-            return nextChapters
-        }
-
-        // The "next chapter" is either:
-        // - The current chapter if it isn't completely read
-        // - The chapters after the current chapter if the current one is completely read
-        val fromChapter = chapters.getOrNull(currChapterIndex)
-        return if (fromChapter != null && !fromChapter.read) {
-            nextChapters
-        } else {
-            nextChapters.drop(1)
+        return chapters.subList(max(0, currChapterIndex), chapters.size).filter { chapter ->
+            chapter.id in visibleIds &&
+                (!onlyUnread || !chapter.read) &&
+                (chapter.id != fromChapterId || !chapter.read)
         }
     }
 }

@@ -65,8 +65,15 @@ class PreferenceRestorer(
                     is IntPreferenceValue -> {
                         if (prefs[key] is Int?) {
                             val newValue = if (key == LibraryPreferences.DEFAULT_CATEGORY_PREF_KEY) {
-                                backupCategoriesById[value.value.toString()]
-                                    ?.let { categoriesByName[it.name]?.id?.toInt() }
+                                if (value.value in -1..0) {
+                                    value.value // System category and the "ask every time" sentinel.
+                                } else {
+                                    remapBackupCategoryId(
+                                        value.value.toString(),
+                                        backupCategoriesById,
+                                        categoriesByName,
+                                    )?.toInt()
+                                }
                             } else {
                                 value.value
                             }
@@ -124,9 +131,7 @@ class PreferenceRestorer(
         if (key !in categoryPreferences) return false
 
         val ids = value.mapNotNull {
-            backupCategoriesById[it]?.name?.let { name ->
-                categoriesByName[name]?.id?.toString()
-            }
+            remapBackupCategoryId(it, backupCategoriesById, categoriesByName)
         }
 
         if (ids.isNotEmpty()) {

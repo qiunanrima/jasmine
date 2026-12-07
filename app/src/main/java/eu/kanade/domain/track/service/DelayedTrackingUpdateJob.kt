@@ -40,18 +40,22 @@ class DelayedTrackingUpdateJob(private val context: Context, workerParams: Worke
 
         withIOContext {
             delayedTrackingStore.getItems()
-                .mapNotNull {
-                    val track = getTracks.awaitOne(it.trackId)
-                    if (track == null) {
-                        delayedTrackingStore.remove(it.trackId)
+                .forEach { item ->
+                    val track = getTracks.awaitOne(item.trackId)
+                    if (track == null || !item.matches(track)) {
+                        delayedTrackingStore.remove(item)
+                        return@forEach
                     }
-                    track?.copy(lastChapterRead = it.lastChapterRead.toDouble())
-                }
-                .forEach { track ->
                     logcat(LogPriority.DEBUG) {
-                        "Updating delayed track item: ${track.mangaId}, last chapter read: ${track.lastChapterRead}"
+                        "Updating delayed track item: ${track.mangaId}, last chapter read: ${item.lastChapterRead}"
                     }
-                    trackChapter.await(context, track.mangaId, track.lastChapterRead, setupJobOnFailure = false)
+                    trackChapter.await(
+                        context,
+                        track.mangaId,
+                        item.lastChapterRead,
+                        setupJobOnFailure = false,
+                        queuedItem = item,
+                    )
                 }
         }
 

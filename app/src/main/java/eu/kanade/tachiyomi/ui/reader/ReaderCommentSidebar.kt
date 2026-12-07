@@ -78,24 +78,29 @@ fun ReaderCommentSidebar(
         comments.clear()
         currentPage = 1
         hasNextPage = false
-        if (enabled) loadComments(1)
-        else onHasContentChanged(false)
+        if (enabled) {
+            loadComments(1)
+        } else {
+            onHasContentChanged(false)
+        }
     }
 
     LaunchedEffect(enabled, comments.size, isLoading) {
         onHasContentChanged(enabled && (isLoading || comments.isNotEmpty()))
     }
 
-    LaunchedEffect(listState, enabled, hasNextPage, isLoading, comments.size) {
+    // Loading changes while fetchComments suspends; only identity/lifecycle changes cancel this effect.
+    LaunchedEffect(listState, source, comicId, enabled) {
         snapshotFlow {
             val layoutInfo = listState.layoutInfo
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            layoutInfo.totalItemsCount > 0 && lastVisible >= layoutInfo.totalItemsCount - 3
+            val nearEnd = layoutInfo.totalItemsCount > 0 && lastVisible >= layoutInfo.totalItemsCount - 3
+            if (nearEnd && enabled && hasNextPage && !isLoading) currentPage + 1 else null
         }
             .distinctUntilChanged()
-            .filter { it && enabled && hasNextPage && !isLoading }
-            .collect {
-                loadComments(currentPage + 1)
+            .filter { it != null }
+            .collect { page ->
+                loadComments(page!!)
             }
     }
 

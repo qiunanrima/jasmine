@@ -1,0 +1,1815 @@
+diff --git a/src/main/kotlin/com/picaapi/ChatroomClient.kt b/src/main/kotlin/com/picaapi/ChatroomClient.kt
+index 50812218e1a00f9749f424f96aa9a880b2b72bff..bbb70fa48f6d82c34ea245070e58748e734def88 100644
+--- a/src/main/kotlin/com/picaapi/ChatroomClient.kt
++++ b/src/main/kotlin/com/picaapi/ChatroomClient.kt
+@@ -88,6 +88,11 @@ class ChatroomClient @JvmOverloads constructor(
+      */
+     @JvmOverloads
+     fun connect(roomUrl: String? = this.roomUrl, userProfile: UserProfileObject? = profile) {
++        val failure = synchronized(this) { connectLocked(roomUrl, userProfile) }
++        failure?.let { listener?.onError(it) }
++    }
++
++    private fun connectLocked(roomUrl: String?, userProfile: UserProfileObject?): Throwable? {
+         userProfile?.let { profile = it }
+         val safeUrl = roomUrl?.takeIf { it.isNotBlank() } ?: defaultRoomUrl
+         this.roomUrl = safeUrl
+@@ -105,16 +110,17 @@ class ChatroomClient @JvmOverloads constructor(
+             try {
+                 IO.socket(defaultRoomUrl, options)
+             } catch (t2: Throwable) {
+-                listener?.onError(t2)
+-                return
++                return t2
+             }
+         }
+         socket = newSocket
+         registerHandlers(newSocket)
+         newSocket.connect()
++        return null
+     }
+ 
+     /** 关闭连接并清理状态。 / Closes the socket and clears the connection state. */
++    @Synchronized
+     fun disconnect() {
+         val current = socket
+         socket = null
+@@ -302,49 +308,89 @@ class ChatroomClient @JvmOverloads constructor(
+ 
+     /** 注册全部服务端事件回调。 / Registers every server-side event handler. */
+     private fun registerHandlers(target: Socket) {
+-        target.on("connect") {
++        // Commit only the active socket's state under the lifecycle lock. External
++        // listeners run afterwards, so they may wait for connect/disconnect on another thread.
++        fun on(event: String, handler: (Array<Any>) -> (() -> Unit)?) {
++            target.on(event) { args ->
++                val notify = synchronized(this) {
++                    if (socket === target) handler(args) else null
++                }
++                notify?.invoke()
++            }
++        }
++        on("connect") {
+             isConnected = true
+-            profile?.let { emit("init", gson.toJson(it, UserProfileObject::class.java)) }
+-            listener?.onConnected()
++            val init = profile?.let { gson.toJson(it, UserProfileObject::class.java) }
++            val observer = listener
++            return@on {
++                init?.let { payload ->
++                    runCatching { target.emit("init", payload) }.onFailure { observer?.onError(it) }
++                }
++                observer?.onConnected()
++            }
+         }
+-        target.on("disconnect") {
++        on("disconnect") {
+             isConnected = false
+-            listener?.onDisconnected(roomUrl)
++            val url = roomUrl
++            val observer = listener
++            return@on { observer?.onDisconnected(url) }
++        }
++        fun message(event: String, type: Int, deliver: (ChatroomListener, ChatMessageObject) -> Unit) {
++            on(event) { args ->
++                val json = args.firstJsonObject() ?: return@on null
++                val message = parseMessage(json, type) ?: return@on null
++                val observer = listener
++                return@on { if (observer != null) deliver(observer, message) }
++            }
+         }
+-        target.on("broadcast_message") { args -> dispatchMessage(args, TYPE_TEXT) { listener?.onMessage(it) } }
+-        target.on("broadcast_image") { args -> dispatchMessage(args, TYPE_IMAGE) { listener?.onImage(it) } }
+-        target.on("broadcast_audio") { args -> dispatchMessage(args, TYPE_AUDIO) { listener?.onAudio(it) } }
+-        target.on("broadcast_ads") { args -> dispatchMessage(args, TYPE_ADS) { listener?.onAds(it) } }
+-        target.on("got_private_message") { args ->
+-            val json = args.firstJsonObject() ?: return@on
+-            val message = parseMessage(json, TYPE_PRIVATE) ?: return@on
++        message("broadcast_message", TYPE_TEXT) { observer, value -> observer.onMessage(value) }
++        message("broadcast_image", TYPE_IMAGE) { observer, value -> observer.onImage(value) }
++        message("broadcast_audio", TYPE_AUDIO) { observer, value -> observer.onAudio(value) }
++        message("broadcast_ads", TYPE_ADS) { observer, value -> observer.onAds(value) }
++        on("got_private_message") { args ->
++            val json = args.firstJsonObject() ?: return@on null
++            val message = parseMessage(json, TYPE_PRIVATE) ?: return@on null
+             message.to = ChatroomToObject(
+                 json.optString("name"),
+                 json.optString("unique_id"),
+                 json.optString("user_id").ifBlank { json.optString("userId") },
+             )
+-            listener?.onPrivateMessage(message)
++            val observer = listener
++            return@on { observer?.onPrivateMessage(message) }
+         }
+-        target.on("new_connection") { args ->
++        on("new_connection") { args ->
+             val count = args.firstJsonObject()?.optString("connections").orEmpty()
+-            listener?.onOnlineCountChanged(count)
+-            listener?.onUserJoined(count)
++            val observer = listener
++            return@on {
++                observer?.onOnlineCountChanged(count)
++                observer?.onUserJoined(count)
++            }
+         }
+-        target.on("connection_close") { args ->
++        on("connection_close") { args ->
+             val count = args.firstJsonObject()?.optString("connections").orEmpty()
+-            listener?.onOnlineCountChanged(count)
+-            listener?.onUserLeft(count)
++            val observer = listener
++            return@on {
++                observer?.onOnlineCountChanged(count)
++                observer?.onUserLeft(count)
++            }
+         }
+-        target.on("receive_notification") { args ->
++        on("receive_notification") { args ->
+             val notice = args.firstJsonObject()?.optString("message").orEmpty()
+-            if (notice.isNotBlank()) listener?.onNotification(notice)
++            val observer = listener
++            return@on { if (notice.isNotBlank()) observer?.onNotification(notice) }
+         }
+-        target.on("kick") { args ->
++        on("kick") { args ->
+             val notice = args.firstJsonObject()?.optString("message").orEmpty()
+-            listener?.onKicked(notice)
+-            disconnect()
++            socket = null
++            isConnected = false
++            val observer = listener
++            return@on {
++                runCatching { target.disconnect() }
++                runCatching { target.off() }
++                observer?.onKicked(notice)
++            }
+         }
+-        target.on("set_profile") { args ->
++        on("set_profile") { args ->
+             val json = args.firstJsonObject()
+             if (json != null) {
+                 profile?.let { p ->
+@@ -354,35 +400,44 @@ class ChatroomClient @JvmOverloads constructor(
+                     val level = json.optInt("level", 0)
+                     if (level > 0) p.level = level
+                 }
+-                listener?.onProfileUpdated(json)
++                val observer = listener
++                return@on { observer?.onProfileUpdated(json) }
+             }
++            null
+         }
+-        target.on("change_character_icon") { args ->
++        on("change_character_icon") { args ->
+             val character = args.firstJsonObject()?.optString("character").orEmpty()
+             if (character.isNotBlank()) {
+                 profile?.character = character
+-                listener?.onCharacterIconChanged(character)
++                val observer = listener
++                return@on { observer?.onCharacterIconChanged(character) }
+             }
++            null
+         }
+-        target.on("change_title") { args ->
+-            val json = args.firstJsonObject() ?: return@on
++        on("change_title") { args ->
++            val json = args.firstJsonObject() ?: return@on null
+             val userId = json.optString("user_id")
+             val title = json.optString("title")
+             if (userId.isNotBlank() && title.isNotBlank()) {
+                 if (profile?.userId == userId) {
+                     profile?.title = title
+                 }
+-                listener?.onTitleChanged(userId, title)
++                val observer = listener
++                return@on { observer?.onTitleChanged(userId, title) }
+             }
++            null
++        }
++        on("error") { args ->
++            val error = args.firstOrNull() as? Throwable ?: IllegalStateException(args.joinToString())
++            val observer = listener
++            return@on { observer?.onError(error) }
++        }
++        on(Socket.EVENT_CONNECT_ERROR) { args ->
++            isConnected = false
++            val error = args.firstOrNull() as? Throwable ?: IllegalStateException(args.joinToString())
++            val observer = listener
++            return@on { observer?.onError(error) }
+         }
+-        target.on("error") { args -> listener?.onError(IllegalStateException(args.joinToString())) }
+-    }
+-
+-    /** 解析并派发一条广播消息。 / Parses and dispatches one broadcast message. */
+-    private inline fun dispatchMessage(args: Array<Any>, type: Int, deliver: (ChatMessageObject) -> Unit) {
+-        val json = args.firstJsonObject() ?: return
+-        val message = parseMessage(json, type) ?: return
+-        deliver(message)
+     }
+ 
+     /**
+diff --git a/src/main/kotlin/com/picaapi/Pica.kt b/src/main/kotlin/com/picaapi/Pica.kt
+index 1e3b1588e0979551f00e5d9e95d1339a6bde1615..bbcce06575d2ed03f68ca6dd9ab0a61c8ee92990 100644
+--- a/src/main/kotlin/com/picaapi/Pica.kt
++++ b/src/main/kotlin/com/picaapi/Pica.kt
+@@ -1,5 +1,6 @@
+ package com.picaapi
+ 
++import com.picacomic.fregata.objects.requests.SignInBody
+ import com.picacomic.fregata.objects.responses.SignInResponse
+ 
+ /**
+@@ -30,6 +31,7 @@ import com.picacomic.fregata.objects.responses.SignInResponse
+  * Java callers use the generated statics: `Pica.init(...)`, `Pica.getClient()`, ...
+  */
+ object Pica {
++    private var generation = 0L
+ 
+     @Volatile
+     private var _client: PicaClient? = null
+@@ -76,10 +78,12 @@ object Pica {
+         tokenStore: PicaTokenStore = MemoryPicaTokenStore,
+     ): PicaClient {
+         synchronized(this) {
+-            this.tokenStore = tokenStore
+             val newClient = PicaClient(config).apply {
+-                updateAuthorization(tokenStore.loadToken())
++                updateAuthorization(tokenStore.loadToken()?.takeIf { it.isNotBlank() } ?: config.authorization)
+             }
++            generation++
++            _client?.updateAuthorization(null)
++            this.tokenStore = tokenStore
+             _client = newClient
+             return newClient
+         }
+@@ -101,18 +105,38 @@ object Pica {
+     @JvmStatic
+     @JvmOverloads
+     fun login(email: String, password: String, persist: Boolean = true): PicaResult<SignInResponse> {
+-        val result = client.login(email, password)
+-        if (persist && result is PicaResult.Success) {
+-            saveToken(result.data.token)
++        val attempt = synchronized(this) {
++            val current = client
++            Triple(current, current.beginLogin(), ++generation)
++        }
++        val result = attempt.first.signIn(SignInBody(email, password))
++        return synchronized(this) {
++            if (_client !== attempt.first || generation != attempt.third) {
++                PicaResult.Failure(httpCode = when (result) {
++                    is PicaResult.Success -> result.httpCode
++                    is PicaResult.Failure -> result.httpCode
++                },
++                    errorCode = "SESSION_SUPERSEDED", message = "Sign-in session was superseded")
++            } else {
++                attempt.first.completeLogin(attempt.second, result) { token ->
++                    if (persist) tokenStore.saveToken(token)
++                }
++            }
+         }
+-        return result
+     }
+ 
+-    /** 保存令牌到 [tokenStore] 并更新内存中的客户端。 / Saves the token to [tokenStore] and updates the in-memory client. */
++    /** Persist first, then publish the token. A failed save keeps the previous session and invalidates pending logins. */
+     @JvmStatic
+     fun saveToken(token: String?) {
+-        tokenStore.saveToken(token)
+-        _client?.updateAuthorization(token)
++        synchronized(this) {
++            generation++
++            val current = _client
++            if (current != null) {
++                current.commitAuthorization(token) { tokenStore.saveToken(token) }
++            } else {
++                tokenStore.saveToken(token)
++            }
++        }
+     }
+ 
+     /** 读取当前令牌。 / Returns the current token. */
+diff --git a/src/main/kotlin/com/picaapi/PicaAsyncClient.kt b/src/main/kotlin/com/picaapi/PicaAsyncClient.kt
+index d683f348de2a55f63b6ef5870a298ceba05e7cce..82f4c0eb33aed8b2fa23d4fbae8ae7c6756fab9f 100644
+--- a/src/main/kotlin/com/picaapi/PicaAsyncClient.kt
++++ b/src/main/kotlin/com/picaapi/PicaAsyncClient.kt
+@@ -50,13 +50,12 @@ class PicaAsyncClient internal constructor(private val client: PicaClient) {
+     fun signIn(body: SignInBody): CompletableFuture<PicaResult<SignInResponse>> =
+         client.callDataAsync("POST", "auth/sign-in", SignInResponse::class.java, body = body, authorized = false)
+ 
+-    fun login(email: String, password: String): CompletableFuture<PicaResult<SignInResponse>> =
+-        signIn(SignInBody(email, password)).thenApply { result ->
+-            if (result is PicaResult.Success) {
+-                client.updateAuthorization(result.data.token)
+-            }
+-            result
++    fun login(email: String, password: String): CompletableFuture<PicaResult<SignInResponse>> {
++        val generation = client.beginLogin()
++        return signIn(SignInBody(email, password)).thenApply { result ->
++            client.completeLogin(generation, result)
+         }
++    }
+ 
+     fun register(body: RegisterBody): CompletableFuture<PicaResult<RegisterResponse>> =
+         client.callRawAsync("POST", "auth/register", RegisterResponse::class.java, body = body, authorized = false)
+diff --git a/src/main/kotlin/com/picaapi/PicaClient.kt b/src/main/kotlin/com/picaapi/PicaClient.kt
+index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71388f5a62 100644
+--- a/src/main/kotlin/com/picaapi/PicaClient.kt
++++ b/src/main/kotlin/com/picaapi/PicaClient.kt
+@@ -4,6 +4,7 @@ import com.google.gson.Gson
+ import com.google.gson.JsonObject
+ import com.google.gson.reflect.TypeToken
+ import com.picacomic.fregata.objects.ComicPageObject
++import com.picacomic.fregata.objects.ComicEpisodeObject
+ import com.picacomic.fregata.objects.NetworkErrorObject
+ import com.picacomic.fregata.objects.requests.AdjustExpBody
+ import com.picacomic.fregata.objects.requests.AvatarBody
+@@ -67,22 +68,33 @@ import java.util.concurrent.atomic.AtomicLong
+ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+ 
+     /** 当前配置（可运行时替换）。 / Current configuration (replaceable at runtime). */
+-    @Volatile
+-    var config: PicaConfig = config
+-        private set
++    val config: PicaConfig
++        get() = state.config
+ 
+     /** 鉴权令牌，会作为 `authorization` 头附加到需要登录的请求。 / Bearer token sent as the `authorization` header on authenticated calls. */
+     @Volatile
+     var authorization: String? = config.authorization
++        set(value) = synchronized(sessionLock) {
++            sessionGeneration++
++            field = value
++        }
+ 
++    private val sessionLock = Any()
++    private var sessionGeneration = 0L
+     private val gson = Gson()
+-    private val serverTimeOffset = AtomicLong(config.timeOffsetSeconds)
++    private class NetworkState(val config: PicaConfig, val offset: AtomicLong, val client: OkHttpClient)
+     @Volatile
+-    private var httpClient: OkHttpClient = buildHttpClient(config)
++    private var state = createState(config)
++
++    private fun createState(config: PicaConfig): NetworkState {
++        val snapshot = config.copy(dnsIps = config.dnsIps.toList())
++        val offset = AtomicLong(snapshot.timeOffsetSeconds)
++        return NetworkState(snapshot, offset, buildHttpClient(snapshot, offset))
++    }
+ 
+     /** 获取底层的 OkHttpClient 实例。 / Raw OkHttpClient instance. */
+     val rawHttpClient: OkHttpClient
+-        get() = httpClient
++        get() = state.client
+ 
+     /** 内置的图片下载器。 / Built-in image and episode downloader. */
+     val downloader: PicaDownloader
+@@ -97,13 +109,11 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+ 
+     /** 最近一次已知的 `Server-Time - 本地时间`（秒）。 / Last known `Server-Time - localTime` in seconds. */
+     val serverTimeOffsetSeconds: Long
+-        get() = serverTimeOffset.get()
++        get() = state.offset.get()
+ 
+     /** 替换当前配置（鉴权令牌单独维护）。 / Replaces the active configuration (authorization is kept separate). */
+     fun updateConfig(newConfig: PicaConfig) {
+-        config = newConfig
+-        serverTimeOffset.set(newConfig.timeOffsetSeconds)
+-        httpClient = buildHttpClient(newConfig)
++        state = createState(newConfig)
+     }
+ 
+     /** 更新鉴权令牌。 / Updates the authorization token. */
+@@ -113,34 +123,78 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+ 
+     // region 传输层 / transport -------------------------------------------------------------------
+ 
+-    private fun buildHttpClient(cfg: PicaConfig): OkHttpClient {
++    private fun buildHttpClient(cfg: PicaConfig, offset: AtomicLong): OkHttpClient {
+         val builder = OkHttpClient.Builder()
++            .followRedirects(false)
++            .followSslRedirects(false)
+         if (cfg.dnsIps.isNotEmpty()) {
+             builder.dns(PicaNetworking.dns(cfg.dnsIps))
+         }
+         PicaNetworking.applySslPolicy(builder, cfg.disableSslVerification)
+         if (cfg.enableLogging) {
+             builder.addInterceptor(
+-                HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BODY },
++                HttpLoggingInterceptor().apply {
++                    level = HttpLoggingInterceptor.Level.BASIC
++                    redactHeader("authorization")
++                },
+             )
+         }
+-        builder.addInterceptor { chain -> signAndProceed(chain) }
++        builder.addInterceptor { chain -> followRedirects(chain, cfg, offset) }
+         return builder.build()
+     }
+ 
+-    /** 为单个请求计算签名并补齐所有协议头。 / Signs a single request and attaches every protocol header. */
+-    private fun signAndProceed(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+-        val cfg = config
+-        val request = chain.request()
++    // API redirects stay on the configured origin and path. Unsigned image GETs
++    // may change hosts, but a body or credential must never cross that boundary.
++    private fun followRedirects(chain: okhttp3.Interceptor.Chain, cfg: PicaConfig, offset: AtomicLong): okhttp3.Response {
++        var request = chain.request()
++        val baseUrl = cfg.normalizedBaseUrl()
++        val apiRequest = request.url.toString().startsWith(baseUrl)
++        repeat(21) { hop ->
++            val response = chain.proceed(signRequest(request, cfg, offset))
++            response.header("Server-Time")?.trim()?.toLongOrNull()?.let { serverTime ->
++                if (request.url.toString().startsWith(baseUrl)) {
++                    offset.set(serverTime - System.currentTimeMillis() / 1000L)
++                }
++            }
++            if (response.code !in listOf(301, 302, 303, 307, 308)) return response
++            val target = response.header("Location")?.let { request.url.resolve(it) } ?: return response
++            if (target.scheme != request.url.scheme) return response
++            val sameOrigin = target.host == request.url.host && target.port == request.url.port
++            if (!sameOrigin && (apiRequest || request.method !in listOf("GET", "HEAD") || request.body != null ||
++                    request.header("authorization") != null || request.header("signature") != null || request.header("api-key") != null)) {
++                return response
++            }
++            if (request.url.toString().startsWith(baseUrl) && !target.toString().startsWith(baseUrl)) return response
++            if (hop == 20) {
++                response.close()
++                throw java.net.ProtocolException("Too many redirects")
++            }
++            val next = request.newBuilder().url(target)
++            if (response.code == 303 && request.method != "HEAD" ||
++                response.code in listOf(301, 302) && request.method == "POST") {
++                next.method("GET", null)
++                    .removeHeader("Content-Type")
++                    .removeHeader("Content-Length")
++                    .removeHeader("Transfer-Encoding")
++            }
++            // Derive from the unsigned request so stale signatures cannot survive a hop.
++            request = next.build()
++            response.close()
++        }
++        error("Unreachable redirect state")
++    }
++
++    /** 为每一跳计算签名并补齐所有协议头。 / Signs each redirect hop separately. */
++    private fun signRequest(request: Request, cfg: PicaConfig, offset: AtomicLong): Request {
+         val requestUrl = request.url.toString()
+         val baseUrl = cfg.normalizedBaseUrl()
+         // 若为图片 CDN 或外部资源，跳过 API 签名与协议头注入
+         if (!requestUrl.startsWith(baseUrl)) {
+-            return chain.proceed(request)
++            return request
+         }
+         val nonce = UUID.randomUUID().toString().replace("-", "")
+-        val path = requestUrl.replace(baseUrl, "")
+-        val time = (System.currentTimeMillis() / 1000L + serverTimeOffset.get()).toString()
++        val path = requestUrl.removePrefix(baseUrl).substringBefore('#')
++        val time = (System.currentTimeMillis() / 1000L + offset.get()).toString()
+         val signature = PicaSignature.sign(
+             path = path,
+             time = time,
+@@ -149,7 +203,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+             apiKey = cfg.apiKey,
+             hmacKey = cfg.hmacKey,
+         )
+-        val signed = request.newBuilder()
++        return request.newBuilder()
+             .header("api-key", cfg.apiKey)
+             .header("accept", "application/vnd.picacomic.com.v1+json")
+             .header("app-channel", cfg.appChannel.toString())
+@@ -163,18 +217,12 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+             .header("app-build-version", cfg.appBuildVersion)
+             .header("User-Agent", cfg.userAgent)
+             .build()
+-
+-        val response = chain.proceed(signed)
+-        response.header("Server-Time")?.trim()?.toLongOrNull()?.let { serverTime ->
+-            serverTimeOffset.set(serverTime - System.currentTimeMillis() / 1000L)
+-        }
+-        return response
+     }
+ 
+     /** 构造带查询参数的完整 URL。 / Builds the full URL including query parameters. */
+-    private fun buildUrl(path: String, query: Map<String, Any?>): HttpUrl {
+-        val url = (config.normalizedBaseUrl() + path).toHttpUrlOrNull()
+-            ?: error("Invalid URL: ${config.normalizedBaseUrl()}$path")
++    private fun buildUrl(cfg: PicaConfig, path: String, query: Map<String, Any?>): HttpUrl {
++        val url = (cfg.normalizedBaseUrl() + path).toHttpUrlOrNull()
++            ?: error("Invalid API URL")
+         val builder = url.newBuilder()
+         query.forEach { (key, value) -> if (value != null) builder.addQueryParameter(key, value.toString()) }
+         return builder.build()
+@@ -182,6 +230,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+ 
+     /** 构造一个 OkHttp 请求。 / Builds a single OkHttp request. */
+     private fun buildRequest(
++        cfg: PicaConfig,
+         method: String,
+         path: String,
+         body: Any?,
+@@ -194,7 +243,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+             else -> null
+         }
+         val builder = Request.Builder()
+-            .url(buildUrl(path, query))
++            .url(buildUrl(cfg, path, query))
+             .method(method, requestBody)
+         if (authorized) {
+             authorization?.takeIf { it.isNotBlank() }?.let { builder.header("authorization", it) }
+@@ -202,6 +251,11 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+         return builder.build()
+     }
+ 
++    private fun newCall(method: String, path: String, body: Any?, query: Map<String, Any?>, authorized: Boolean): Call {
++        val snapshot = state
++        return snapshot.client.newCall(buildRequest(snapshot.config, method, path, body, query, authorized))
++    }
++
+     /** 执行一个载荷包裹在 [GeneralResponse] 中的同步请求。 */
+     internal fun <T> callData(
+         method: String,
+@@ -211,7 +265,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+         query: Map<String, Any?> = emptyMap(),
+         authorized: Boolean = true,
+     ): PicaResult<T> = executeData(
+-        httpClient.newCall(buildRequest(method, path, body, query, authorized)),
++        newCall(method, path, body, query, authorized),
+         dataType,
+     )
+ 
+@@ -224,7 +278,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+         query: Map<String, Any?> = emptyMap(),
+         authorized: Boolean = true,
+     ): PicaResult<T> = executeRaw(
+-        httpClient.newCall(buildRequest(method, path, body, query, authorized)),
++        newCall(method, path, body, query, authorized),
+         type,
+     )
+ 
+@@ -237,7 +291,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+         query: Map<String, Any?> = emptyMap(),
+         authorized: Boolean = true,
+     ): CompletableFuture<PicaResult<T>> = executeDataAsync(
+-        httpClient.newCall(buildRequest(method, path, body, query, authorized)),
++        newCall(method, path, body, query, authorized),
+         dataType,
+     )
+ 
+@@ -250,93 +304,68 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+         query: Map<String, Any?> = emptyMap(),
+         authorized: Boolean = true,
+     ): CompletableFuture<PicaResult<T>> = executeRawAsync(
+-        httpClient.newCall(buildRequest(method, path, body, query, authorized)),
++        newCall(method, path, body, query, authorized),
+         type,
+     )
+ 
+     /** 解析 `{ code, message, data }` 信封并返回 `data`。 */
+     @Suppress("UNCHECKED_CAST")
+     private fun <T> executeData(call: Call, dataType: Type): PicaResult<T> {
+-        return try {
+-            call.execute().use { response ->
+-                val text = response.body?.string()
+-                if (!response.isSuccessful) return failure(response.code, text)
+-                if (!text.isNullOrBlank()) businessFailure(response.code, text)?.let { return it }
+-                if (dataType == Unit::class.java) return PicaResult.Success(Unit as T, response.code)
+-                if (text.isNullOrBlank()) return PicaResult.Success(null as T, response.code)
+-                val envelopeType = TypeToken.getParameterized(GeneralResponse::class.java, dataType).type
+-                val envelope: GeneralResponse<*> = gson.fromJson(text, envelopeType)
+-                val data = (envelope.data ?: if (dataType == Unit::class.java) Unit else null) as T
+-                PicaResult.Success(data, response.code)
+-            }
+-        } catch (t: Throwable) {
+-            PicaResult.Failure(httpCode = null, message = t.message, cause = t)
+-        }
++        return execute(call, dataType, true)
+     }
+ 
+     /** 直接解析响应体为 [type]。 */
+     @Suppress("UNCHECKED_CAST")
+     private fun <T> executeRaw(call: Call, type: Type): PicaResult<T> {
++        return execute(call, type, false)
++    }
++
++    private fun <T> execute(call: Call, type: Type, envelope: Boolean): PicaResult<T> {
++        return try {
++            parseResponse(call.execute(), type, envelope)
++        } catch (t: Exception) {
++            PicaResult.Failure(httpCode = null, message = "Request failed before response", cause = t)
++        }
++    }
++
++    @Suppress("UNCHECKED_CAST")
++    private fun <T> parseResponse(response: okhttp3.Response, type: Type, envelope: Boolean): PicaResult<T> {
+         return try {
+-            call.execute().use { response ->
++            response.use {
+                 val text = response.body?.string()
+                 if (!response.isSuccessful) return failure(response.code, text)
+                 if (!text.isNullOrBlank()) businessFailure(response.code, text)?.let { return it }
+                 if (type == Unit::class.java) return PicaResult.Success(Unit as T, response.code)
+-                if (text.isNullOrBlank()) return PicaResult.Success(null as T, response.code)
+-                PicaResult.Success(gson.fromJson<T>(text, type), response.code)
++                if (text.isNullOrBlank()) return protocolFailure(response.code, "Missing response payload")
++                val data: Any? = if (envelope) {
++                    val envelopeType = TypeToken.getParameterized(GeneralResponse::class.java, type).type
++                    gson.fromJson<GeneralResponse<*>?>(text, envelopeType)?.data
++                } else {
++                    gson.fromJson<Any?>(text, type)
++                }
++                if (data == null) return protocolFailure(response.code, "Missing response payload")
++                if (data is SignInResponse && data.token.isNullOrBlank()) {
++                    return protocolFailure(response.code, "Missing sign-in token")
++                }
++                PicaResult.Success(data as T, response.code)
+             }
+-        } catch (t: Throwable) {
+-            PicaResult.Failure(httpCode = null, message = t.message, cause = t)
++        } catch (t: Exception) {
++            PicaResult.Failure(httpCode = response.code, errorCode = "INVALID_RESPONSE", message = "Unable to read or parse response", cause = t)
+         }
+     }
+ 
+-    private fun <T> executeDataAsync(call: Call, dataType: Type): CompletableFuture<PicaResult<T>> {
+-        val future = CompletableFuture<PicaResult<T>>()
+-        call.enqueue(object : okhttp3.Callback {
+-            override fun onFailure(call: Call, e: java.io.IOException) {
+-                future.complete(PicaResult.Failure(httpCode = null, message = e.message, cause = e))
+-            }
++    private fun protocolFailure(httpCode: Int, message: String): PicaResult.Failure =
++        PicaResult.Failure(httpCode = httpCode, errorCode = "INVALID_RESPONSE", message = message)
+ 
+-            override fun onResponse(call: Call, response: okhttp3.Response) {
+-                try {
+-                    response.use { res ->
+-                        val text = res.body?.string()
+-                        if (!res.isSuccessful) {
+-                            future.complete(failure(res.code, text))
+-                            return
+-                        }
+-                        if (!text.isNullOrBlank()) {
+-                            businessFailure(res.code, text)?.let {
+-                                future.complete(it)
+-                                return
+-                            }
+-                        }
+-                        if (dataType == Unit::class.java) {
+-                            @Suppress("UNCHECKED_CAST")
+-                            future.complete(PicaResult.Success(Unit as T, res.code))
+-                            return
+-                        }
+-                        if (text.isNullOrBlank()) {
+-                            @Suppress("UNCHECKED_CAST")
+-                            future.complete(PicaResult.Success(null as T, res.code))
+-                            return
+-                        }
+-                        val envelopeType = TypeToken.getParameterized(GeneralResponse::class.java, dataType).type
+-                        val envelope: GeneralResponse<*> = gson.fromJson(text, envelopeType)
+-                        @Suppress("UNCHECKED_CAST")
+-                        val data = (envelope.data ?: if (dataType == Unit::class.java) Unit else null) as T
+-                        future.complete(PicaResult.Success(data, res.code))
+-                    }
+-                } catch (t: Throwable) {
+-                    future.complete(PicaResult.Failure(httpCode = null, message = t.message, cause = t))
+-                }
+-            }
+-        })
+-        return future
++    private fun <T> executeDataAsync(call: Call, dataType: Type): CompletableFuture<PicaResult<T>> {
++        return executeAsync(call, dataType, true)
+     }
+ 
+     private fun <T> executeRawAsync(call: Call, type: Type): CompletableFuture<PicaResult<T>> {
++        return executeAsync(call, type, false)
++    }
++
++    private fun <T> executeAsync(call: Call, type: Type, envelope: Boolean): CompletableFuture<PicaResult<T>> {
+         val future = CompletableFuture<PicaResult<T>>()
+         call.enqueue(object : okhttp3.Callback {
+             override fun onFailure(call: Call, e: java.io.IOException) {
+@@ -344,35 +373,7 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+             }
+ 
+             override fun onResponse(call: Call, response: okhttp3.Response) {
+-                try {
+-                    response.use { res ->
+-                        val text = res.body?.string()
+-                        if (!res.isSuccessful) {
+-                            future.complete(failure(res.code, text))
+-                            return
+-                        }
+-                        if (!text.isNullOrBlank()) {
+-                            businessFailure(res.code, text)?.let {
+-                                future.complete(it)
+-                                return
+-                            }
+-                        }
+-                        if (type == Unit::class.java) {
+-                            @Suppress("UNCHECKED_CAST")
+-                            future.complete(PicaResult.Success(Unit as T, res.code))
+-                            return
+-                        }
+-                        if (text.isNullOrBlank()) {
+-                            @Suppress("UNCHECKED_CAST")
+-                            future.complete(PicaResult.Success(null as T, res.code))
+-                            return
+-                        }
+-                        @Suppress("UNCHECKED_CAST")
+-                        future.complete(PicaResult.Success(gson.fromJson<T>(text, type), res.code))
+-                    }
+-                } catch (t: Throwable) {
+-                    future.complete(PicaResult.Failure(httpCode = null, message = t.message, cause = t))
+-                }
++                future.complete(parseResponse(response, type, envelope))
+             }
+         })
+         return future
+@@ -418,11 +419,50 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+ 
+     /** 登录成功时自动保存令牌，之后无需手动调用 [updateAuthorization]。 / Signs in and stores the token automatically. */
+     fun login(email: String, password: String): PicaResult<SignInResponse> {
++        val generation = beginLogin()
+         val result = signIn(SignInBody(email, password))
+-        if (result is PicaResult.Success) updateAuthorization(result.data.token)
+-        return result
++        return completeLogin(generation, result)
+     }
+ 
++    internal fun beginLogin(): Long = synchronized(sessionLock) { ++sessionGeneration }
++
++    internal fun commitAuthorization(token: String?, persist: () -> Unit) = synchronized(sessionLock) {
++        // Invalidate pending logins even when storage fails, without publishing an unpersisted token.
++        sessionGeneration++
++        persist()
++        authorization = token
++    }
++
++    internal fun completeLogin(
++        generation: Long,
++        result: PicaResult<SignInResponse>,
++        onCommit: (String) -> Unit = {},
++    ): PicaResult<SignInResponse> =
++        synchronized(sessionLock) {
++            if (generation != sessionGeneration) {
++                PicaResult.Failure(httpCode = when (result) {
++                    is PicaResult.Success -> result.httpCode
++                    is PicaResult.Failure -> result.httpCode
++                },
++                    errorCode = "SESSION_SUPERSEDED", message = "Sign-in session was superseded")
++            } else {
++                if (result is PicaResult.Success) {
++                    try {
++                        onCommit(result.data.token)
++                    } catch (e: Exception) {
++                        return@synchronized PicaResult.Failure(
++                            httpCode = result.httpCode,
++                            errorCode = "TOKEN_PERSISTENCE_FAILED",
++                            message = "Unable to save token; previous session retained",
++                            cause = e,
++                        )
++                    }
++                    authorization = result.data.token
++                }
++                result
++            }
++        }
++
+     /** `POST auth/register` — 注册新账号。 / create a new account. */
+     fun register(body: RegisterBody): PicaResult<RegisterResponse> =
+         callRaw("POST", "auth/register", RegisterResponse::class.java, body = body, authorized = false)
+@@ -631,6 +671,47 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+             query = mapOf("page" to page),
+         )
+ 
++    /** Returns a complete episode collection, or a failure; never a partial list. */
++    fun getAllComicEpisodes(comicId: String): PicaResult<List<ComicEpisodeObject>> {
++        val episodes = mutableListOf<ComicEpisodeObject>()
++        val orders = mutableSetOf<Int>()
++        var currentPage = 1
++        var expectedPages: Int? = null
++        var expectedTotal: Int? = null
++        while (true) {
++            when (val result = getComicEpisodes(comicId, currentPage)) {
++                is PicaResult.Failure -> return result
++                is PicaResult.Success -> {
++                    val data = result.data.eps ?: return protocolFailure(result.httpCode, "Missing episode pagination")
++                    val docs = data.docs ?: return protocolFailure(result.httpCode, "Missing episode documents")
++                    if (currentPage == 1 && data.page == 1 && data.pages == 0 && data.total == 0 && docs.isEmpty()) {
++                        return PicaResult.Success(emptyList(), result.httpCode)
++                    }
++                    if (data.page != currentPage || data.pages < currentPage || data.total < 0 ||
++                        expectedPages?.let { it != data.pages } == true ||
++                        expectedTotal?.let { it != data.total } == true ||
++                        docs.isEmpty() && (currentPage < data.pages || data.total > 0)) {
++                        return protocolFailure(result.httpCode, "Inconsistent episode pagination")
++                    }
++                    for (episode in docs) {
++                        if (episode == null || episode.order <= 0 || !orders.add(episode.order)) {
++                            return protocolFailure(result.httpCode, "Invalid or duplicate episode")
++                        }
++                        episodes.add(episode)
++                    }
++                    expectedPages = data.pages
++                    expectedTotal = data.total
++                    if (episodes.size > data.total) return protocolFailure(result.httpCode, "Invalid episode total")
++                    if (currentPage == data.pages) {
++                        if (episodes.size != data.total) return protocolFailure(result.httpCode, "Incomplete episode collection")
++                        return PicaResult.Success(episodes, result.httpCode)
++                    }
++                    currentPage++
++                }
++            }
++        }
++    }
++
+     /** `GET comics/{comicId}/order/{order}/pages?page=` — 按章节序号取页。 / pages by episode order. */
+     @JvmOverloads
+     fun getComicPagesByOrder(
+@@ -662,13 +743,28 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+     fun getAllComicPagesByOrder(comicId: String, order: Int): PicaResult<List<ComicPageObject>> {
+         val allPages = mutableListOf<ComicPageObject>()
+         var currentPage = 1
++        var expectedPages: Int? = null
++        var expectedTotal: Int? = null
+         while (true) {
+             when (val res = getComicPagesByOrder(comicId, order, currentPage)) {
+                 is PicaResult.Success -> {
+-                    val pageData = res.data.pages ?: break
+-                    val docs = pageData.docs ?: emptyList()
++                    val pageData = res.data.pages ?: return protocolFailure(res.httpCode, "Missing pagination")
++                    val docs = pageData.docs ?: return protocolFailure(res.httpCode, "Missing page documents")
++                    if (currentPage == 1 && pageData.page == 1 && pageData.pages == 0 && pageData.total == 0 && docs.isEmpty()) {
++                        return PicaResult.Success(emptyList(), res.httpCode)
++                    }
++                    if (pageData.page != currentPage || pageData.pages < currentPage ||
++                        docs.any { it == null } ||
++                        (expectedPages != null && expectedPages != pageData.pages) ||
++                        (expectedTotal != null && expectedTotal != pageData.total) ||
++                        (docs.isEmpty() && (currentPage < pageData.pages || pageData.total > 0))) {
++                        return protocolFailure(res.httpCode, "Inconsistent pagination")
++                    }
++                    expectedPages = pageData.pages
++                    expectedTotal = pageData.total
+                     allPages.addAll(docs)
+-                    if (currentPage >= pageData.pages || docs.isEmpty()) {
++                    if (currentPage >= pageData.pages) {
++                        if (allPages.size != pageData.total) return protocolFailure(res.httpCode, "Incomplete page collection")
+                         break
+                     }
+                     currentPage++
+diff --git a/src/main/kotlin/com/picaapi/PicaConfig.kt b/src/main/kotlin/com/picaapi/PicaConfig.kt
+index f8d8fcbb0f6079e859e954b262f6c24bb71fa089..bfde68fb0c817f6825461517e9b32e0313ae0252 100644
+--- a/src/main/kotlin/com/picaapi/PicaConfig.kt
++++ b/src/main/kotlin/com/picaapi/PicaConfig.kt
+@@ -1,6 +1,7 @@
+ package com.picaapi
+ 
+ import java.util.UUID
++import okhttp3.HttpUrl.Companion.toHttpUrl
+ 
+ /**
+  * [PicaClient] 的不可变配置。
+@@ -42,7 +43,7 @@ data class PicaConfig @JvmOverloads constructor(
+     val authorization: String? = null,
+     /** 签名时对本地时钟施加的初始偏移（秒）。 / Initial offset (seconds) applied to the local clock when signing. */
+     val timeOffsetSeconds: Long = 0L,
+-    /** 是否通过 [okhttp3.logging.HttpLoggingInterceptor] 打印完整请求/响应体。 / Log full request/response bodies through [okhttp3.logging.HttpLoggingInterceptor]. */
++    /** 是否打印基本请求/响应信息（不包含请求体、响应体或鉴权头）。 / Log basic metadata without bodies or authorization headers. */
+     val enableLogging: Boolean = false,
+     /** 是否跳过 SSL 证书/主机名校验（对应原 `KEY_DISABLE_SSL_VERIFICATION`）。 / Skip SSL certificate and hostname verification (original `KEY_DISABLE_SSL_VERIFICATION`). */
+     val disableSslVerification: Boolean = false,
+@@ -52,7 +53,15 @@ data class PicaConfig @JvmOverloads constructor(
+     val imageServer: String? = null,
+ ) {
+     /** 规范化 baseUrl，确保以斜杠结尾。 / Normalizes [baseUrl] so it always ends with a slash. */
+-    fun normalizedBaseUrl(): String = if (baseUrl.endsWith("/")) baseUrl else "$baseUrl/"
++    fun normalizedBaseUrl(): String {
++        val url = baseUrl.toHttpUrl()
++        require(url.query == null && url.fragment == null && url.username.isEmpty() && url.password.isEmpty()) {
++            "API base URL must not contain credentials, query or fragment"
++        }
++        return url.newBuilder().apply {
++            if (!url.encodedPath.endsWith("/")) addPathSegment("")
++        }.build().toString()
++    }
+ 
+     /** 基于当前配置创建 Builder。 / Creates a [Builder] pre-populated with current settings. */
+     fun toBuilder(): Builder = Builder()
+diff --git a/src/main/kotlin/com/picaapi/PicaImages.kt b/src/main/kotlin/com/picaapi/PicaImages.kt
+index 5ab113fc09dfe0b248d1d38b0ab9ae17d1faef5f..db454f9201890c00ff1e3ff938f369d8dcbc1518 100644
+--- a/src/main/kotlin/com/picaapi/PicaImages.kt
++++ b/src/main/kotlin/com/picaapi/PicaImages.kt
+@@ -26,14 +26,16 @@ object PicaImages {
+     @JvmOverloads
+     fun thumbnailUrl(thumbnail: ThumbnailObject?, imageServer: String? = null): String? {
+         if (thumbnail == null) return null
+-        val fileServer = thumbnail.fileServer ?: return null
++        val path = thumbnail.path?.takeIf { it.isNotBlank() } ?: return null
++        val fileServer = thumbnail.fileServer
+         if (fileServer.equals("http://lorempixel.com", ignoreCase = true)) {
+-            return fileServer + thumbnail.path
++            return "${fileServer!!.trimEnd('/')}/${path.trimStart('/')}"
+         }
+         if (!imageServer.isNullOrBlank()) {
+-            return imageServer + thumbnail.path
++            return "${imageServer.trimEnd('/')}/${path.trimStart('/')}"
+         }
+-        return "$fileServer/static/${thumbnail.path}"
++        if (fileServer.isNullOrBlank()) return null
++        return "${fileServer.trimEnd('/')}/static/${path.trimStart('/')}"
+     }
+ 
+     /** 拼装漫画单页图片的完整 URL。 / Builds URL for comic page. */
+diff --git a/src/main/kotlin/com/picaapi/PicaResult.kt b/src/main/kotlin/com/picaapi/PicaResult.kt
+index 74b7b71976e3ac52954dc1236d900566fb47a9df..b9ef6fabab5f0e0597853ec4359fca4df89c2e47 100644
+--- a/src/main/kotlin/com/picaapi/PicaResult.kt
++++ b/src/main/kotlin/com/picaapi/PicaResult.kt
+@@ -37,7 +37,10 @@ sealed class PicaResult<out T> {
+         val cause: Throwable? = null,
+     ) : PicaResult<Nothing>() {
+         /** 是否为网络层错误（未收到任何 HTTP 响应）。 / Whether this is a network-layer error (no HTTP response received). */
+-        val isNetworkError: Boolean get() = httpCode == null
++        val isNetworkError: Boolean get() = httpCode == null && errorCode != "SESSION_SUPERSEDED"
++
++        /** 收到响应但载荷不符合协议。 / Response received with an invalid payload. */
++        val isProtocolError: Boolean get() = errorCode == "INVALID_RESPONSE"
+ 
+         /** 构造等价的 [PicaException]。 / Converts to an equivalent [PicaException]. */
+         fun toException(): PicaException = PicaException(
+diff --git a/src/main/kotlin/com/picaapi/PicaTokenStore.kt b/src/main/kotlin/com/picaapi/PicaTokenStore.kt
+index 32679fc9b1902aae733c021cbd2cd1becc93c27b..5d460d6f4be0fee5ca3c62df7f3e6cfb607564f6 100644
+--- a/src/main/kotlin/com/picaapi/PicaTokenStore.kt
++++ b/src/main/kotlin/com/picaapi/PicaTokenStore.kt
+@@ -1,6 +1,8 @@
+ package com.picaapi
+ 
+ import java.io.File
++import java.nio.file.Files
++import java.nio.file.StandardCopyOption
+ 
+ /**
+  * 令牌持久化接口。应用可自行实现（如 Android 的 SharedPreferences / DataStore）。
+@@ -11,7 +13,7 @@ interface PicaTokenStore {
+     /** 读取已保存的令牌，没有则返回 null。 / Loads the saved token, or null. */
+     fun loadToken(): String?
+ 
+-    /** 保存令牌；传 null 表示清除。 / Saves the token; null clears it. */
++    /** Saves the token; null clears it. Throw on failure and leave the previous value intact. */
+     fun saveToken(token: String?)
+ }
+ 
+@@ -31,8 +33,8 @@ object MemoryPicaTokenStore : PicaTokenStore {
+  * 基于文件的令牌存储，适合桌面/服务端等 JVM 环境。
+  * File-based token store, suitable for desktop/server JVM environments.
+  *
+- * 目录不存在会自动创建；写入失败（如无权限）会被静默忽略。
+- * The parent directory is created on demand; write failures are ignored silently.
++ * Creates the parent directory on demand and atomically replaces the token file.
++ * Persistence failures are propagated, leaving the previous token unchanged.
+  */
+ class FilePicaTokenStore(private val file: File) : PicaTokenStore {
+ 
+@@ -43,15 +45,18 @@ class FilePicaTokenStore(private val file: File) : PicaTokenStore {
+     }
+ 
+     override fun saveToken(token: String?) {
++        val target = file.absoluteFile.toPath()
++        if (token.isNullOrBlank()) {
++            Files.deleteIfExists(target)
++            return
++        }
++        Files.createDirectories(target.parent)
++        val temporary = Files.createTempFile(target.parent, ".pica-token-", ".tmp")
+         try {
+-            if (token.isNullOrBlank()) {
+-                if (file.exists()) file.delete()
+-            } else {
+-                file.parentFile?.mkdirs()
+-                file.writeText(token)
+-            }
+-        } catch (_: Exception) {
+-            // 忽略持久化失败，不阻断登录流程。 / Ignore persistence failures; never block the login flow.
++            Files.write(temporary, token.toByteArray(Charsets.UTF_8))
++            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
++        } finally {
++            runCatching { Files.deleteIfExists(temporary) }
+         }
+     }
+ }
+diff --git a/src/test/kotlin/com/picaapi/OfflineRegressionTest.kt b/src/test/kotlin/com/picaapi/OfflineRegressionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a12a17dab81bf7ff0623b9bec7b81721a5c0616
+--- /dev/null
++++ b/src/test/kotlin/com/picaapi/OfflineRegressionTest.kt
+@@ -0,0 +1,538 @@
++package com.picaapi
++
++import com.google.gson.Gson
++import com.picacomic.fregata.objects.ThumbnailObject
++import com.picacomic.fregata.objects.responses.SignInResponse
++import com.sun.net.httpserver.HttpExchange
++import com.sun.net.httpserver.HttpServer
++import io.socket.client.IO
++import io.socket.client.Socket
++import okhttp3.Request
++import org.junit.jupiter.api.Test
++import java.net.InetSocketAddress
++import java.io.IOException
++import java.nio.file.Files
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.Executors
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicReference
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.logging.Handler
++import java.util.logging.LogRecord
++import java.util.logging.Logger
++
++/** All HTTP traffic stays on loopback; no account or remote endpoint is used. */
++class OfflineRegressionTest {
++    private class Server : AutoCloseable {
++        private val workers = Executors.newCachedThreadPool()
++        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
++        val handler = AtomicReference<(HttpExchange) -> String>({ "{\"code\":200,\"data\":{}}" })
++        val url: String get() = "http://127.0.0.1:${server.address.port}/"
++        init {
++            server.executor = workers
++            server.createContext("/") { exchange ->
++                try {
++                    val bytes = handler.get()(exchange).toByteArray()
++                    if (exchange.responseCode == -1) {
++                        exchange.sendResponseHeaders(200, bytes.size.toLong())
++                        exchange.responseBody.use { it.write(bytes) }
++                    }
++                } finally { exchange.close() }
++            }
++            server.start()
++        }
++        override fun close() { server.stop(0); workers.shutdownNow() }
++    }
++
++    private fun CountDownLatch.awaitChecked() = check(await(5, TimeUnit.SECONDS)) { "Timed out" }
++    private fun <T> CompletableFuture<T>.result(): T = get(5, TimeUnit.SECONDS)
++    private fun token(value: String) = "{\"code\":200,\"data\":{\"token\":\"$value\"}}"
++
++    @Test fun emptyAndMalformedPayloadsFailInBothTransports() {
++        Server().use { server ->
++            val client = PicaClient(PicaConfig(baseUrl = server.url))
++            for (body in listOf("", "null", "{}", "{\"data\":null}", "{", "{\"data\":[]}")) {
++                server.handler.set { body }
++                for (result in listOf(client.getCategories(), client.async.getCategories().result(),
++                    client.callRaw<SignInResponse>("GET", "raw", SignInResponse::class.java),
++                    client.callRawAsync<SignInResponse>("GET", "raw", SignInResponse::class.java).result())) {
++                    check(result is PicaResult.Failure && result.httpCode == 200 && result.isProtocolError) { "$body: $result" }
++                    check(!result.isNetworkError)
++                }
++            }
++            server.handler.set { "" }
++            check(client.callData<Unit>("PUT", "unit", Unit::class.java).isSuccess)
++            check(client.callDataAsync<Unit>("PUT", "unit", Unit::class.java).result().isSuccess)
++            server.handler.set { "{\"code\":401,\"message\":\"denied\"}" }
++            check(client.getCategories().getFailureOrNull()?.errorCode == "401")
++            server.handler.set { "{\"code\":200,\"data\":{}}" }
++            check(client.login("a", "b").isFailure)
++            check(client.async.login("a", "b").result().isFailure)
++            check(client.authorization == null)
++        }
++    }
++
++    @Test fun lateLoginCannotRestoreOrReplaceSession() {
++        Server().use { server ->
++            val entered = CountDownLatch(1)
++            val release = CountDownLatch(1)
++            server.handler.set { exchange ->
++                if (exchange.requestBody.reader().readText().contains("old")) {
++                    entered.countDown(); release.awaitChecked(); token("old-token")
++                } else token("new-token")
++            }
++            val client = PicaClient(PicaConfig(baseUrl = server.url))
++            val old = client.async.login("old", "password")
++            entered.awaitChecked()
++            check(client.login("new", "password").isSuccess)
++            release.countDown()
++            check(old.result().getFailureOrNull()?.errorCode == "SESSION_SUPERSEDED")
++            check(client.authorization == "new-token")
++            val first = client.beginLogin()
++            client.authorization = null
++            check(client.completeLogin(first, PicaResult.Success(SignInResponse().apply { token = "stale" })).isFailure)
++            val staleFailure = client.completeLogin(first, PicaResult.Failure(httpCode = 200)).getFailureOrNull()!!
++            check(staleFailure.httpCode == 200 && !staleFailure.isNetworkError)
++            check(!client.completeLogin(first, PicaResult.Failure(httpCode = null)).getFailureOrNull()!!.isNetworkError)
++            check(client.authorization == null)
++        }
++    }
++
++    @Test fun globalLogoutAndInitInvalidateInFlightPersistence() {
++        for (replace in listOf(false, true)) Server().use { server ->
++            val entered = CountDownLatch(1)
++            val release = CountDownLatch(1)
++            server.handler.set { entered.countDown(); release.awaitChecked(); token("old-token") }
++            val oldStore = TestStore()
++            Pica.init(PicaConfig(baseUrl = server.url), oldStore)
++            val old = CompletableFuture.supplyAsync { Pica.login("old", "password") }
++            entered.awaitChecked()
++            val newStore = TestStore()
++            if (replace) Pica.init(PicaConfig(authorization = "explicit"), newStore) else Pica.logout()
++            release.countDown()
++            check(old.result().isFailure)
++            check(oldStore.value == null && newStore.value == null)
++            check(Pica.token() == if (replace) "explicit" else null)
++        }
++    }
++
++    private class TestStore : PicaTokenStore {
++        var value: String? = null
++        override fun loadToken() = value
++        override fun saveToken(token: String?) { value = token }
++    }
++
++    @Test fun globalLatestLoginAndStoredTokenHaveDefinedPrecedence() {
++        Server().use { server ->
++            val entered = CountDownLatch(1)
++            val release = CountDownLatch(1)
++            server.handler.set { exchange ->
++                if (exchange.requestBody.reader().readText().contains("old")) {
++                    entered.countDown(); release.awaitChecked(); token("old-token")
++                } else token("new-token")
++            }
++            val store = TestStore().apply { value = "stored-token" }
++            Pica.init(PicaConfig(baseUrl = server.url, authorization = "explicit"), store)
++            check(Pica.token() == "stored-token")
++            val old = CompletableFuture.supplyAsync { Pica.login("old", "password") }
++            entered.awaitChecked()
++            check(Pica.login("new", "password").isSuccess)
++            release.countDown()
++            check(old.result().isFailure)
++            check(Pica.token() == "new-token" && store.value == "new-token")
++            Pica.logout()
++        }
++    }
++
++    @Test fun queuedRequestUsesItsOriginalNetworkAndSigningConfiguration() {
++        Server().use { server ->
++            val firstEntered = CountDownLatch(1)
++            val release = CountDownLatch(1)
++            val signed = AtomicReference<String>()
++            server.handler.set { exchange ->
++                exchange.responseHeaders.add("Server-Time", "100")
++                if (exchange.requestURI.path.endsWith("categories")) {
++                    firstEntered.countDown(); release.awaitChecked()
++                } else signed.set(exchange.requestHeaders.getFirst("api-key"))
++                "{\"data\":{}}"
++            }
++            val client = PicaClient(PicaConfig(baseUrl = server.url + "old/", apiKey = "old-key"))
++            client.rawHttpClient.dispatcher.maxRequests = 1
++            val first = client.async.getCategories()
++            firstEntered.awaitChecked()
++            val queued = client.async.getBanners()
++            client.updateConfig(PicaConfig(baseUrl = server.url + "new/", apiKey = "new-key"))
++            release.countDown()
++            check(first.result().isSuccess && queued.result().isSuccess)
++            check(signed.get() == "old-key")
++            check(client.serverTimeOffsetSeconds == 0L)
++        }
++    }
++
++    @Test fun canonicalBaseUrlSignsOnlyMatchingApiPaths() {
++        val cfg = PicaConfig(baseUrl = "https://EXAMPLE.COM:443/api")
++        check(cfg.normalizedBaseUrl() == "https://example.com/api/")
++        val client = PicaClient(cfg)
++        val captured = AtomicReference<Request>()
++        val network = client.rawHttpClient.newBuilder().addInterceptor { chain ->
++            captured.set(chain.request())
++            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
++                .code(200).message("OK").body(okhttp3.ResponseBody.EMPTY).build()
++        }.build()
++        for ((url, shouldSign) in listOf("https://example.com/api/categories?q=a" to true,
++            "https://example.com/apix/categories" to false, "https://example.com.evil/api/" to false)) {
++            network.newCall(Request.Builder().url(url).build()).execute().close()
++            val request = captured.get()
++            check((request.header("signature") != null) == shouldSign)
++            if (shouldSign) check(request.header("signature") == PicaSignature.sign("categories?q=a",
++                request.header("time")!!, request.header("nonce")!!, "GET", cfg.apiKey, cfg.hmacKey))
++        }
++    }
++
++    @Test fun aggregationRejectsMissingAndInconsistentPages() {
++        Server().use { server ->
++            val client = PicaClient(PicaConfig(baseUrl = server.url))
++            fun page(number: Int, docs: String, pages: Int = 2, total: Int = 2) =
++                "{\"data\":{\"pages\":{\"page\":$number,\"pages\":$pages,\"total\":$total,\"docs\":$docs}}}"
++            for (last in listOf("{\"data\":{}}", "{\"data\":{\"pages\":{}}}", page(2, "[]"),
++                page(1, "[{}]"), page(2, "[{}]", 3), page(2, "[{}]", total = 3))) {
++                server.handler.set { if (it.requestURI.query == "page=1") page(1, "[{}]") else last }
++                check(client.getAllComicPagesByOrder("comic", 1).isFailure) { last }
++            }
++            server.handler.set { if (it.requestURI.query == "page=1") page(1, "[{}]") else page(2, "[{}]") }
++            check(client.getAllComicPagesByOrder("comic", 1).getOrThrow().size == 2)
++            server.handler.set { page(1, "[]", pages = 0, total = 0) }
++            check(client.getAllComicPagesByOrder("comic", 1).getOrThrow().isEmpty())
++        }
++    }
++
++    @Test fun customCdnDoesNotRequireFallbackHost() {
++        val thumb = Gson().fromJson("{\"path\":\"/abc.jpg\"}", ThumbnailObject::class.java)
++        check(PicaImages.thumbnailUrl(thumb, "https://cdn.example.com") == "https://cdn.example.com/abc.jpg")
++        check(PicaImages.thumbnailUrl(thumb, "https://cdn.example.com/static/") == "https://cdn.example.com/static/abc.jpg")
++        check(PicaImages.thumbnailUrl(thumb) == null)
++    }
++
++    @Test fun episodeAggregationNeverReturnsAPartialOrAmbiguousCollection() {
++        Server().use { server ->
++            val client = PicaClient(PicaConfig(baseUrl = server.url))
++            fun page(number: Int, docs: String, pages: Int = 2, total: Int = 2) =
++                """{"data":{"eps":{"page":$number,"pages":$pages,"total":$total,"docs":$docs}}}"""
++            for (last in listOf("""{"data":{}}""", """{"data":{"eps":{"page":2,"pages":2,"total":2}}}""",
++                page(2, "[]"), page(2, "[null]"), page(1, "[{\"order\":2}]"),
++                page(2, "[{\"order\":2}]", pages = 3), page(2, "[{\"order\":2}]", total = 3),
++                page(2, "[{\"order\":1}]"), page(2, "[{}]"))) {
++                server.handler.set { if (it.requestURI.query == "page=1") page(1, "[{\"order\":1}]") else last }
++                val result = client.getAllComicEpisodes("comic")
++                check(result.getFailureOrNull()?.isProtocolError == true) { "$last: $result" }
++            }
++            server.handler.set { if (it.requestURI.query == "page=1") page(1, "[{\"order\":1}]") else page(2, "[{\"order\":2}]") }
++            check(client.getAllComicEpisodes("comic").getOrThrow().map { it.order } == listOf(1, 2))
++            server.handler.set { page(1, "[]", pages = 0, total = 0) }
++            check(client.getAllComicEpisodes("comic").getOrThrow().isEmpty())
++            server.handler.set {
++                if (it.requestURI.query == "page=1") page(1, "[{\"order\":1}]") else {
++                    it.sendResponseHeaders(503, -1)
++                    ""
++                }
++            }
++            check(client.getAllComicEpisodes("comic").getFailureOrNull()?.httpCode == 503)
++        }
++    }
++
++    @Test fun crossOriginRedirectsNeverReceiveLoginBodiesOrAuthorization() {
++        Server().use { origin -> Server().use { destination ->
++            val received = AtomicInteger()
++            destination.handler.set { received.incrementAndGet(); token("leaked") }
++            for (code in listOf(301, 302, 303, 307, 308)) {
++                origin.handler.set {
++                    it.responseHeaders.add("Location", destination.url + "stolen")
++                    it.sendResponseHeaders(code, -1)
++                    ""
++                }
++                val client = PicaClient(PicaConfig(baseUrl = origin.url, authorization = "synthetic-token"))
++                check(client.login("synthetic-user", "synthetic-password").getFailureOrNull()?.httpCode == code)
++                check(client.async.login("synthetic-user", "synthetic-password").result().getFailureOrNull()?.httpCode == code)
++                check(client.getCategories().getFailureOrNull()?.httpCode == code)
++                check(client.authorization == "synthetic-token")
++            }
++            check(received.get() == 0)
++        } }
++    }
++
++    @Test fun sameOriginRedirectsResignEveryEncodedPathQueryAndMethod() {
++        Server().use { server ->
++            val cfg = PicaConfig(baseUrl = server.url)
++            for (code in listOf(302, 303, 307, 308)) {
++                val seen = mutableListOf<String>()
++                server.handler.set { exchange ->
++                    val path = exchange.requestURI.toASCIIString().removePrefix("/")
++                    val method = exchange.requestMethod
++                    val headers = exchange.requestHeaders
++                    check(headers.getFirst("signature") == PicaSignature.sign(path,
++                        headers.getFirst("time"), headers.getFirst("nonce"), method, cfg.apiKey, cfg.hmacKey))
++                    val body = exchange.requestBody.reader().readText()
++                    seen.add(path)
++                    if (path == "auth/sign-in") {
++                        check(body.contains("synthetic-password"))
++                        exchange.responseHeaders.add("Location", "/redirect%2Fone?x=a%26b")
++                        exchange.sendResponseHeaders(code, -1)
++                        ""
++                    } else if (path.startsWith("redirect")) {
++                        check(method == if (code in listOf(307, 308)) "POST" else "GET")
++                        check(body.contains("synthetic-password") == (code in listOf(307, 308)))
++                        exchange.responseHeaders.add("Location", "/final?q=last%3Fvalue#client-only")
++                        exchange.sendResponseHeaders(308, -1)
++                        ""
++                    } else token("done")
++                }
++                check(PicaClient(cfg).login("synthetic-user", "synthetic-password").isSuccess)
++                check(seen == listOf("auth/sign-in", "redirect%2Fone?x=a%26b", "final?q=last%3Fvalue"))
++            }
++        }
++    }
++
++    @Test fun unsignedImageRedirectsRemainUsableWithoutApiCredentials() {
++        Server().use { origin -> Server().use { cdn ->
++            origin.handler.set {
++                it.responseHeaders.add("Location", cdn.url + "image")
++                it.sendResponseHeaders(307, -1)
++                ""
++            }
++            cdn.handler.set {
++                check(it.requestHeaders.getFirst("authorization") == null)
++                check(it.requestHeaders.getFirst("signature") == null)
++                check(it.requestHeaders.getFirst("api-key") == null)
++                "synthetic-image"
++            }
++            val client = PicaClient(PicaConfig(baseUrl = origin.url + "api/", authorization = "synthetic-token"))
++            check(client.fetchImageBytes(origin.url + "image").getOrThrow().decodeToString() == "synthetic-image")
++        } }
++    }
++
++    @Test fun redirectLoopsAreBoundedAndApiRedirectsCannotLeaveTheConfiguredPath() {
++        Server().use { server ->
++            val calls = AtomicInteger()
++            server.handler.set {
++                calls.incrementAndGet()
++                it.responseHeaders.add("Location", "/loop")
++                it.sendResponseHeaders(307, -1)
++                ""
++            }
++            val result = PicaClient(PicaConfig(baseUrl = server.url)).getCategories()
++            check(result.getFailureOrNull()?.cause is java.net.ProtocolException)
++            check(calls.get() == 21)
++            calls.set(0)
++            check(PicaClient(PicaConfig(baseUrl = server.url + "api/")).getCategories().getFailureOrNull()?.httpCode == 307)
++            check(calls.get() == 1)
++        }
++    }
++
++    @Test fun failedInitialChatHandshakeReachesPublicErrorListener() {
++        Server().use { server ->
++            server.handler.set { it.sendResponseHeaders(403, -1); "" }
++            val room = ChatroomClient()
++            val notified = CountDownLatch(1)
++            val capturedError = AtomicReference<Throwable>()
++            room.listener = object : ChatroomListener {
++                override fun onError(error: Throwable) {
++                    check(!Thread.holdsLock(room))
++                    capturedError.set(error)
++                    notified.countDown()
++                }
++            }
++            try {
++                room.connect(server.url)
++                notified.awaitChecked()
++                check(capturedError.get() != null && !room.isConnected)
++            } finally { room.disconnect() }
++        }
++    }
++
++    @Test fun loggingDoesNotContainCredentialsOrTokens() {
++        val messages = mutableListOf<String>()
++        val logger = Logger.getLogger(okhttp3.OkHttpClient::class.java.name)
++        val capture = object : Handler() {
++            override fun publish(record: LogRecord) { messages.add(record.message) }
++            override fun flush() {}
++            override fun close() {}
++        }
++        logger.addHandler(capture)
++        try {
++            Server().use { server ->
++                server.handler.set { token("secret-response-token") }
++                val client = PicaClient(PicaConfig(baseUrl = server.url, enableLogging = true, authorization = "secret-auth"))
++                check(client.login("someone", "secret-password").isSuccess)
++                check(client.getCategories().isSuccess)
++            }
++            check(messages.isNotEmpty())
++            check(messages.none { it.contains("secret-") })
++        } finally { logger.removeHandler(capture) }
++    }
++
++    @Test fun staleSocketCallbacksCannotChangeCurrentConnection() {
++        val room = ChatroomClient()
++        val oldSocket = IO.socket("http://127.0.0.1:1", IO.Options().apply { forceNew = true })
++        val newSocket = IO.socket("http://127.0.0.1:2", IO.Options().apply { forceNew = true })
++        val socketField = ChatroomClient::class.java.getDeclaredField("socket").apply { isAccessible = true }
++        val register = ChatroomClient::class.java.getDeclaredMethod("registerHandlers", Socket::class.java).apply { isAccessible = true }
++        socketField.set(room, oldSocket)
++        register.invoke(room, oldSocket)
++        val staleConnect = oldSocket.listeners("connect").last()
++        val staleDisconnect = oldSocket.listeners("disconnect").last()
++        val staleKick = oldSocket.listeners("kick").last()
++        val staleError = oldSocket.listeners(Socket.EVENT_CONNECT_ERROR).last()
++        socketField.set(room, newSocket)
++        register.invoke(room, newSocket)
++        newSocket.listeners("connect").last().call()
++        staleDisconnect.call(); staleConnect.call(); staleKick.call(); staleError.call(IOException("stale"))
++        check(room.isConnected && socketField.get(room) === newSocket)
++        room.disconnect()
++    }
++
++    @Test fun chatListenersCanWaitForDisconnectOnAnotherThread() {
++        val room = ChatroomClient()
++        val socket = IO.socket("http://127.0.0.1:1", IO.Options().apply { forceNew = true })
++        val field = ChatroomClient::class.java.getDeclaredField("socket").apply { isAccessible = true }
++        val register = ChatroomClient::class.java.getDeclaredMethod("registerHandlers", Socket::class.java).apply { isAccessible = true }
++        field.set(room, socket)
++        register.invoke(room, socket)
++        val workers = Executors.newSingleThreadExecutor()
++        room.listener = object : ChatroomListener {
++            override fun onConnected() {
++                check(!Thread.holdsLock(room))
++                workers.submit { room.disconnect() }.get(2, TimeUnit.SECONDS)
++            }
++        }
++        try {
++            socket.listeners("connect").last().call()
++            check(!room.isConnected && field.get(room) == null)
++        } finally {
++            workers.shutdownNow()
++            room.disconnect()
++        }
++    }
++
++    @Test fun lateChatProfileCallbacksCannotMutateReplacementSession() {
++        val room = ChatroomClient()
++        val old = IO.socket("http://127.0.0.1:1", IO.Options().apply { forceNew = true })
++        val replacement = IO.socket("http://127.0.0.1:2", IO.Options().apply { forceNew = true })
++        val field = ChatroomClient::class.java.getDeclaredField("socket").apply { isAccessible = true }
++        val register = ChatroomClient::class.java.getDeclaredMethod("registerHandlers", Socket::class.java).apply { isAccessible = true }
++        field.set(room, old)
++        register.invoke(room, old)
++        val profile = com.picacomic.fregata.objects.UserProfileObject().apply { name = "replacement"; character = "new" }
++        room.setProfile(profile)
++        var notified = false
++        room.listener = object : ChatroomListener {
++            override fun onProfileUpdated(json: org.json.JSONObject) { notified = true }
++            override fun onCharacterIconChanged(character: String) { notified = true }
++        }
++        field.set(room, replacement)
++        old.listeners("set_profile").last().call(org.json.JSONObject("""{"name":"stale"}"""))
++        old.listeners("change_character_icon").last().call(org.json.JSONObject("""{"character":"stale"}"""))
++        check(profile.name == "replacement" && profile.character == "new" && !notified)
++        room.disconnect()
++    }
++
++    private class FailingStore : PicaTokenStore {
++        var value: String? = "previous"
++        var fail = true
++        override fun loadToken() = value
++        override fun saveToken(token: String?) {
++            if (fail) throw IOException("storage unavailable")
++            value = token
++        }
++    }
++
++    @Test fun failedTokenSaveAndLogoutRetainPreviousSessionAndInvalidatePendingLogin() {
++        val store = FailingStore()
++        val client = Pica.init(PicaConfig(), store)
++        for (token in listOf("replacement", null)) {
++            val attempt = client.beginLogin()
++            val error = runCatching { Pica.saveToken(token) }.exceptionOrNull()
++            check(error is IOException)
++            check(Pica.token() == "previous" && store.value == "previous")
++            check(client.completeLogin(attempt, PicaResult.Success(SignInResponse().apply { this.token = "stale" })).isFailure)
++        }
++        check(Pica.init(PicaConfig(), store).authorization == "previous")
++        store.fail = false
++        Pica.saveToken("replacement")
++        check(Pica.token() == "replacement" && store.value == "replacement")
++        Pica.logout()
++        check(Pica.token() == null && store.value == null)
++    }
++
++    @Test fun failedLoginPersistenceReturnsFailureWithoutPublishingToken() {
++        Server().use { server ->
++            server.handler.set { token("new-token") }
++            val store = FailingStore()
++            Pica.init(PicaConfig(baseUrl = server.url), store)
++            val result = Pica.login("new", "password")
++            check(result.getFailureOrNull()?.errorCode == "TOKEN_PERSISTENCE_FAILED")
++            check(result.getFailureOrNull()?.httpCode == 200)
++            check(Pica.token() == "previous" && store.value == "previous")
++            store.fail = false
++            check(Pica.login("new", "password").isSuccess)
++            check(Pica.token() == "new-token" && store.value == "new-token")
++            Pica.logout()
++        }
++    }
++
++    @Test fun tokenRemainsPreviousUntilPersistenceCompletes() {
++        val entered = CountDownLatch(1)
++        val release = CountDownLatch(1)
++        val store = object : PicaTokenStore {
++            @Volatile var value: String? = "previous"
++            override fun loadToken() = value
++            override fun saveToken(token: String?) {
++                if (token == "replacement") {
++                    entered.countDown()
++                    release.awaitChecked()
++                }
++                value = token
++            }
++        }
++        Pica.init(PicaConfig(), store)
++        val save = CompletableFuture.runAsync { Pica.saveToken("replacement") }
++        try {
++            entered.awaitChecked()
++            check(Pica.token() == "previous" && store.value == "previous")
++        } finally { release.countDown() }
++        save.result()
++        check(Pica.token() == "replacement" && store.value == "replacement")
++        Pica.logout()
++    }
++
++    @Test fun fileTokenStoreReplacesAndDeletesAtomicallyAndReportsFailure() {
++        val root = Files.createTempDirectory("pica-token-regression").toFile()
++        try {
++            val file = java.io.File(root, "token")
++            val store = FilePicaTokenStore(file)
++            store.saveToken("first")
++            store.saveToken("second")
++            check(store.loadToken() == "second")
++            val impossible = FilePicaTokenStore(java.io.File(file, "child"))
++            check(runCatching { impossible.saveToken("new") }.isFailure)
++            check(store.loadToken() == "second")
++            store.saveToken(null)
++            check(!file.exists() && root.listFiles()!!.isEmpty())
++        } finally { root.deleteRecursively() }
++    }
++
++    companion object {
++        @JvmStatic fun main(args: Array<String>) {
++            try {
++                val test = OfflineRegressionTest()
++                val methods = OfflineRegressionTest::class.java.declaredMethods.filter { it.isAnnotationPresent(Test::class.java) }
++                methods.forEach { it.invoke(test); println("PASS ${it.name}") }
++                println("${methods.size} offline regression checks passed")
++            } catch (t: Throwable) {
++                t.printStackTrace()
++                kotlin.system.exitProcess(1)
++            }
++            kotlin.system.exitProcess(0)
++        }
++    }
++}
+diff --git a/tests/OfflineKotlinLauncher.java b/tests/OfflineKotlinLauncher.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..01d581ef81b86fcf12f3a31d3d579c09b7b376f9
+--- /dev/null
++++ b/tests/OfflineKotlinLauncher.java
+@@ -0,0 +1,35 @@
++import java.io.PrintWriter;
++import java.nio.file.Path;
++import org.junit.platform.engine.discovery.DiscoverySelectors;
++import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
++import org.junit.platform.launcher.core.LauncherFactory;
++import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
++
++public final class OfflineKotlinLauncher {
++    @SuppressWarnings("removal")
++    public static void main(String[] args) {
++        System.setSecurityManager(new SecurityManager() {
++            @Override public void checkPermission(java.security.Permission permission) {}
++            @Override public void checkConnect(String host, int port) {
++                if (!host.equals("127.0.0.1") && !host.equals("localhost") &&
++                    !host.equals("::1") && !host.equals("0:0:0:0:0:0:0:1")) {
++                    throw new SecurityException("Offline tests forbid external connections: " + host + ":" + port);
++                }
++            }
++        });
++        var request = LauncherDiscoveryRequestBuilder.request()
++            .selectors(DiscoverySelectors.selectClasspathRoots(java.util.Set.of(Path.of(args[0]))))
++            .configurationParameter("junit.jupiter.execution.timeout.default", "30 s")
++            .configurationParameter("junit.jupiter.execution.timeout.thread.mode.default", "separate_thread")
++            .build();
++        var listener = new SummaryGeneratingListener();
++        var launcher = LauncherFactory.create();
++        launcher.registerTestExecutionListeners(listener);
++        launcher.execute(request);
++        var result = listener.getSummary();
++        var output = new PrintWriter(System.out, true);
++        result.printTo(output);
++        result.printFailuresTo(output);
++        System.exit(result.getTotalFailureCount() == 0 && result.getTestsFoundCount() > 0 ? 0 : 1);
++    }
++}
+diff --git a/tests/README.md b/tests/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a771d7f6e997505b9540432a9c04cc35c48d1b5f
+--- /dev/null
++++ b/tests/README.md
+@@ -0,0 +1,45 @@
++# Offline regression runner
++
++From the repository root, with a JDK 17+ on `PATH` (or `JAVA_HOME`):
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-offline.ps1
++```
++
++The script directly compiles **all current Java sources**, including the bundled
++Engine.IO/Socket.IO modules, then all production Kotlin and
++`OfflineRegressionTest.kt`. It runs the test class's standalone main (currently
++16 checks). HTTP fixtures use loopback only; no account is needed.
++
++No Gradle task or dependency download is performed. Required JARs must already
++exist in the Gradle cache. The exact versions are listed in the script, including
++Kotlin compiler 2.2.21, OkHttp 5.3.2, Gson 2.10.1, JSON 20231013 and JUnit API
++6.1.3 (annotation only; no JUnit engine is launched). These are the versions used
++for the verified direct compilation, not a change to Gradle's test dependencies.
++Missing dependencies fail explicitly. Override the cache location with:
++
++```powershell
++./tests/run-offline.ps1 -GradleUserHome D:/gradle-cache -TimeoutSeconds 180
++```
++
++Each invocation owns a unique directory under `build/offline-regression/`;
++neither existing Gradle classes nor fixed temporary classes are used. The owned
++directory is removed on exit. Compilation errors, assertion failures and timeouts
++return nonzero. The standalone main terminates its JVM on completion; on timeout,
++the script kills and waits for that JVM, including its HTTP/socket worker threads.
++
++This is a focused regression entry point, not a replacement for the complete
++Gradle/JUnit suite or live API compatibility testing.
++# 全量离线 JUnit
++
++在仓库根目录运行：
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/run-offline-junit.ps1
++```
++
++需要 JDK 17（默认 JAVA_HOME，可传 -JdkHome）。仅使用本机 Gradle/Maven 缓存及 `%LOCALAPPDATA%/Temp/opencode` 中的真实依赖，不下载、不调用 Gradle。额外缓存可传 -CacheRoots。
++
++脚本重新编译 engine.io、socket.io 及 API 生产 Java/Kotlin；编译执行 JavaInteropTest、PicaClientTest、OfflineRegressionTest，仅排除 RealApiProbeTest。使用真实 JUnit 5.10.2，launcher 仅允许 loopback 网络连接。每次使用新的 build/offline-junit/<GUID> 目录保存类文件、依赖路径、编译及 JUnit 日志。缺失依赖、编译失败、测试失败或发现零项测试均非零退出。
++
++实际结果：36 项全部成功，0 失败、0 跳过、0 中止，退出码 0。日志：build/offline-junit/3512f3a7787749e9a7fc0aafbe359173/junit.log。
+diff --git a/tests/run-offline-junit.ps1 b/tests/run-offline-junit.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..003f268d06c130aafdc88e6a2cc234e69a0ea971
+--- /dev/null
++++ b/tests/run-offline-junit.ps1
+@@ -0,0 +1,67 @@
++param(
++    [string[]] $CacheRoots = @("$env:USERPROFILE/.gradle/caches/modules-2/files-2.1", "$env:USERPROFILE/.m2/repository", "$env:LOCALAPPDATA/Temp/opencode"),
++    [string] $JdkHome = $env:JAVA_HOME,
++    [string] $OutputDirectory = ''
++)
++$ErrorActionPreference = 'Stop'
++try {
++    $root = Split-Path $PSScriptRoot -Parent
++    if (!$OutputDirectory) { $OutputDirectory = Join-Path $root ("build/offline-junit/" + [guid]::NewGuid().ToString('N')) }
++    if (Test-Path $OutputDirectory) { throw "Output directory must be new: $OutputDirectory" }
++    New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
++    $out = (Resolve-Path $OutputDirectory).Path
++    $java = Join-Path $JdkHome 'bin/java.exe'
++    $javac = Join-Path $JdkHome 'bin/javac.exe'
++    $ErrorActionPreference = 'Continue'
++    $version = (& $java -version 2>&1 | Out-String)
++    $ErrorActionPreference = 'Stop'
++    if ($version -notmatch 'version "17[.]') { throw 'Set -JdkHome to JDK 17 (required for the network guard).' }
++    $jars = @($CacheRoots | ForEach-Object { if (Test-Path $_) { Get-ChildItem $_ -Recurse -Filter *.jar -File } })
++    function Jar($name, $version) {
++        $jar = $jars | Where-Object Name -eq "$name-$version.jar" | Select-Object -First 1
++        if (!$jar) { throw "Missing cached $name-$version.jar; add its cache to -CacheRoots. No downloads are performed." }
++        $jar.FullName
++    }
++    function Run($exe, [string[]] $arguments, $log) {
++        $ErrorActionPreference = 'Continue'
++        & $exe @arguments 2>&1 | Tee-Object -FilePath (Join-Path $out $log) | ForEach-Object { Write-Host $_ }
++        $ErrorActionPreference = 'Stop'
++        if ($LASTEXITCODE -ne 0) { throw "$exe failed with exit $LASTEXITCODE; see $out/$log" }
++    }
++    $compiler = @((Jar 'kotlin-compiler-embeddable' '2.2.21'), (Jar 'kotlin-stdlib' '2.2.21'), (Jar 'kotlin-script-runtime' '2.2.21'), (Jar 'kotlin-reflect' '2.2.21'), (Jar 'kotlinx-coroutines-core-jvm' '1.8.0'), (Jar 'annotations' '23.0.0'))
++    $deps = @(
++        (Jar 'kotlin-stdlib' '2.2.21'), (Jar 'annotations' '23.0.0'),
++        (Jar 'okhttp-jvm' '5.3.2'), (Jar 'logging-interceptor' '5.3.2'), (Jar 'okio-jvm' '3.16.4'),
++        (Jar 'gson' '2.10.1'), (Jar 'json' '20231013'), (Jar 'mockwebserver3' '5.3.2'),
++        (Jar 'junit-jupiter-api' '5.10.2'), (Jar 'junit-jupiter-engine' '5.10.2'), (Jar 'junit-jupiter-params' '5.10.2'),
++        (Jar 'junit-platform-commons' '1.10.2'), (Jar 'junit-platform-engine' '1.10.2'), (Jar 'junit-platform-launcher' '1.10.2'),
++        (Jar 'opentest4j' '1.3.0'), (Jar 'apiguardian-api' '1.1.2')
++    )
++    $deps | Set-Content (Join-Path $out 'dependencies.txt')
++    $main = Join-Path $out 'main'; $test = Join-Path $out 'test'
++    New-Item -ItemType Directory -Path $main,$test | Out-Null
++    $cp = $deps -join ';'
++    $javaMain = @('engine.io-client-java','socket.io-client-java','.') | ForEach-Object {
++        Get-ChildItem "$root/$_/src/main/java" -Recurse -Filter *.java | ForEach-Object FullName
++    }
++    $argsFile = Join-Path $out 'java-main.args'
++    [IO.File]::WriteAllLines($argsFile, @($javaMain | ForEach-Object { '"' + $_.Replace('\','/') + '"' }), (New-Object Text.UTF8Encoding($false)))
++    Run $javac @('--release','17','-encoding','UTF-8','-cp',$cp,'-d',$main,"@$argsFile") 'compile-java-main.log'
++    $kotlinc = @('-cp',($compiler -join ';'),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','17','-Xjvm-default=all')
++    $sources = @(Get-ChildItem "$root/src/main/kotlin" -Recurse -Filter *.kt | ForEach-Object FullName)
++    Run $java ($kotlinc + @('-classpath',"$main;$cp",'-d',$main) + $sources) 'compile-kotlin-main.log'
++    # Never compile or discover the explicit online probe.
++    $sources = @(Get-ChildItem "$root/src/test/kotlin" -Recurse -Filter *.kt | Where-Object Name -ne 'RealApiProbeTest.kt' | ForEach-Object FullName)
++    Run $java ($kotlinc + @("-Xfriend-paths=$main",'-classpath',"$main;$cp",'-d',$test) + $sources) 'compile-kotlin-test.log'
++    $sources = @(Get-ChildItem "$root/src/test/java" -Recurse -Filter *.java | ForEach-Object FullName)
++    Run $javac (@('--release','17','-encoding','UTF-8','-cp',"$test;$main;$cp",'-d',$test) + $sources + @("$PSScriptRoot/OfflineKotlinLauncher.java")) 'compile-java-test.log'
++    Push-Location $root
++    try { Run $java @('-Djava.security.manager=allow','-Djava.awt.headless=true','-cp',"$test;$main;$root/src/test/resources;$cp",'OfflineKotlinLauncher',$test) 'junit.log' }
++    finally { Pop-Location }
++    Write-Host "Offline JUnit passed. Output: $out"
++    exit 0
++} catch {
++    if ($out) { $_ | Out-String | Set-Content (Join-Path $out 'failure.log') }
++    Write-Error $_ -ErrorAction Continue
++    exit 1
++}
+diff --git a/tests/run-offline.ps1 b/tests/run-offline.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..e30c5127e5654db6f9d5b16a4a1bb6e3e779d4c9
+--- /dev/null
++++ b/tests/run-offline.ps1
+@@ -0,0 +1,102 @@
++param(
++    [string]$GradleUserHome = $env:GRADLE_USER_HOME,
++    [int]$TimeoutSeconds = 120
++)
++
++$ErrorActionPreference = 'Stop'
++$exitCode = 1
++$runner = $null
++$output = $null
++
++try {
++    if ($TimeoutSeconds -lt 1) { throw 'TimeoutSeconds must be positive' }
++    $root = Split-Path $PSScriptRoot -Parent
++    if (!$GradleUserHome) { $GradleUserHome = Join-Path $HOME '.gradle' }
++    $cache = Join-Path $GradleUserHome 'caches/modules-2/files-2.1'
++    function Find-Jar([string]$Artifact, [string]$Version) {
++        $directory = Join-Path $cache "$Artifact/$Version"
++        $jar = Get-ChildItem $directory -Recurse -Filter '*.jar' -ErrorAction SilentlyContinue |
++            Where-Object { $_.Name -notmatch '-(sources|javadoc)\.jar$' } |
++            Sort-Object FullName | Select-Object -First 1
++        if (!$jar) { throw "Missing cached dependency: $Artifact/$Version. This runner never downloads dependencies." }
++        return $jar.FullName
++    }
++    function Find-JdkTool([string]$Name) {
++        if ($env:JAVA_HOME) {
++            $tool = Join-Path $env:JAVA_HOME "bin/$Name.exe"
++            if (Test-Path $tool) { return $tool }
++        }
++        return (Get-Command $Name -ErrorAction Stop).Source
++    }
++    $java = Find-JdkTool 'java'
++    $javac = Find-JdkTool 'javac'
++    $compiler = @(
++        (Find-Jar 'org.jetbrains.kotlin/kotlin-compiler-embeddable' '2.2.21'),
++        (Find-Jar 'org.jetbrains.kotlin/kotlin-stdlib' '2.2.21'),
++        (Find-Jar 'org.jetbrains.kotlin/kotlin-script-runtime' '2.2.21'),
++        (Find-Jar 'org.jetbrains.kotlin/kotlin-reflect' '2.2.21'),
++        (Find-Jar 'org.jetbrains/annotations' '23.0.0'),
++        (Find-Jar 'org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm' '1.8.0')
++    )
++    $dependencies = @(
++        (Find-Jar 'org.jetbrains.kotlin/kotlin-stdlib' '2.2.21'),
++        (Find-Jar 'org.jetbrains/annotations' '23.0.0'),
++        (Find-Jar 'com.squareup.okhttp3/okhttp-jvm' '5.3.2'),
++        (Find-Jar 'com.squareup.okhttp3/logging-interceptor' '5.3.2'),
++        (Find-Jar 'com.squareup.okio/okio-jvm' '3.16.4'),
++        (Find-Jar 'com.google.code.gson/gson' '2.10.1'),
++        (Find-Jar 'org.json/json' '20231013'),
++        # Only the @Test annotation is used by this standalone reflection runner.
++        (Find-Jar 'org.junit.jupiter/junit-jupiter-api' '6.1.3')
++    )
++    # A unique, owned directory prevents races with Gradle and concurrent runner invocations.
++    $output = Join-Path $root ("build/offline-regression/" + [guid]::NewGuid().ToString('N'))
++    $classes = Join-Path $output 'classes'
++    New-Item -ItemType Directory -Force $classes | Out-Null
++    $classpath = (@($classes) + $dependencies) -join [IO.Path]::PathSeparator
++    $javaSources = @(
++        Get-ChildItem "$root/engine.io-client-java/src/main/java" -Recurse -Filter '*.java'
++        Get-ChildItem "$root/socket.io-client-java/src/main/java" -Recurse -Filter '*.java'
++        Get-ChildItem "$root/src/main/java" -Recurse -Filter '*.java'
++    )
++    $javaArgs = Join-Path $output 'java-sources.args'
++    $javaSources | ForEach-Object { '"' + $_.FullName.Replace('\', '/') + '"' } |
++        Set-Content -Encoding UTF8 $javaArgs
++    # javac argument files must not have a UTF-8 BOM (Windows PowerShell 5 adds one).
++    [IO.File]::WriteAllText($javaArgs, (Get-Content -Raw $javaArgs), (New-Object Text.UTF8Encoding($false)))
++    & $javac --release 17 -encoding UTF-8 -classpath $classpath -d $classes "@$javaArgs"
++    if ($LASTEXITCODE -ne 0) { throw "Java compilation failed (exit $LASTEXITCODE)" }
++
++    $sources = @(Get-ChildItem "$root/src/main/kotlin" -Recurse -Filter '*.kt' | ForEach-Object FullName)
++    $sources += "$root/src/test/kotlin/com/picaapi/OfflineRegressionTest.kt"
++    & $java -cp ($compiler -join [IO.Path]::PathSeparator) org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
++        -no-stdlib -no-reflect -jvm-target 17 -Xjvm-default=all -classpath $classpath -d $classes @sources
++    if ($LASTEXITCODE -ne 0) { throw "Kotlin compilation failed (exit $LASTEXITCODE)" }
++
++    # The test main exits explicitly on success/failure, terminating OkHttp/Socket.IO threads.
++    # A hard deadline also terminates those threads if a regression hangs the runner.
++    $runner = New-Object System.Diagnostics.Process
++    $runner.StartInfo.FileName = $java
++    $runner.StartInfo.Arguments = '-cp "' + $classpath + '" com.picaapi.OfflineRegressionTest'
++    $runner.StartInfo.UseShellExecute = $false
++    if (!$runner.Start()) { throw 'Unable to start offline regression runner' }
++    if (!$runner.WaitForExit($TimeoutSeconds * 1000)) {
++        throw "Offline regression runner exceeded $TimeoutSeconds seconds"
++    }
++    $runner.WaitForExit()
++    $exitCode = $runner.ExitCode
++    if ($exitCode -ne 0) { throw "Offline regression runner failed (exit $exitCode)" }
++} catch {
++    [Console]::Error.WriteLine($_.Exception.Message)
++    if ($exitCode -eq 0) { $exitCode = 1 }
++} finally {
++    if ($runner) {
++        if (!$runner.HasExited) {
++            $runner.Kill()
++            $runner.WaitForExit()
++        }
++        $runner.Dispose()
++    }
++    if ($output -and (Test-Path $output)) { Remove-Item -LiteralPath $output -Recurse -Force }
++}
++exit $exitCode

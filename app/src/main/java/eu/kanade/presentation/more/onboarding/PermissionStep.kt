@@ -75,7 +75,6 @@ internal class PermissionStep : OnboardingStep {
         }
 
         Column {
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val permissionRequester = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission(),

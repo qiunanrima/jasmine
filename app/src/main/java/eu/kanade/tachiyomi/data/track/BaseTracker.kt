@@ -167,10 +167,8 @@ abstract class BaseTracker(
 
     private suspend fun updateRemote(track: Track): Unit = withIOContext {
         try {
-            update(track)
-            track.toDomainTrack(idRequired = false)?.let {
-                insertTrack.await(it)
-            }
+            val original = track.toDomainTrack(idRequired = false) ?: return@withIOContext
+            insertTrack.await(update(track).toDomainTrack(original))
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to update remote track data id=$id" }
             withUIContext {

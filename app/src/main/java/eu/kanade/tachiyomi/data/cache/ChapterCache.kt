@@ -65,9 +65,9 @@ class ChapterCache(
      * @param chapter the chapter.
      * @return the list of pages.
      */
-    fun getPageListFromCache(chapter: Chapter): List<Page> {
+    fun getPageListFromCache(chapter: Chapter, cacheVersion: Int = 0): List<Page> {
         // Get the key for the chapter.
-        val key = DiskUtil.hashKeyForDisk(getKey(chapter))
+        val key = DiskUtil.hashKeyForDisk(getKey(chapter, cacheVersion))
 
         // Convert JSON string to list of objects. Throws an exception if snapshot is null
         return diskCache.get(key).use {
@@ -81,7 +81,7 @@ class ChapterCache(
      * @param chapter the chapter.
      * @param pages list of pages.
      */
-    fun putPageListToCache(chapter: Chapter, pages: List<Page>) {
+    fun putPageListToCache(chapter: Chapter, pages: List<Page>, cacheVersion: Int = 0) {
         // Convert list of pages to json string.
         val cachedValue = json.encodeToString(pages)
 
@@ -90,7 +90,7 @@ class ChapterCache(
 
         try {
             // Get editor from md5 key.
-            val key = DiskUtil.hashKeyForDisk(getKey(chapter))
+            val key = DiskUtil.hashKeyForDisk(getKey(chapter, cacheVersion))
             editor = diskCache.edit(key) ?: return
 
             // Write chapter urls to cache.
@@ -203,8 +203,9 @@ class ChapterCache(
         }
     }
 
-    private fun getKey(chapter: Chapter): String {
-        return "${chapter.mangaId}${chapter.url}"
+    private fun getKey(chapter: Chapter, cacheVersion: Int): String {
+        val key = "${chapter.mangaId}${chapter.url}"
+        return if (cacheVersion == 0) key else "$key:pages:$cacheVersion"
     }
 }
 

@@ -71,15 +71,15 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
                     Result.failure()
                 }
             } finally {
-                notifier.cancelProgressNotification()
+                notifier.cancelProgressNotification(metadata = true)
             }
         }
     }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         return ForegroundInfo(
-            Notifications.ID_LIBRARY_PROGRESS,
-            notifier.progressNotificationBuilder.build(),
+            Notifications.ID_METADATA_PROGRESS,
+            notifier.metadataProgressNotificationBuilder.build(),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             } else {
@@ -135,7 +135,7 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
                 .awaitAll()
         }
 
-        notifier.cancelProgressNotification()
+        notifier.cancelProgressNotification(metadata = true)
     }
 
     private suspend fun withUpdateNotification(
@@ -151,6 +151,7 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
             updatingManga,
             completed.load(),
             mangaToUpdate.size,
+            metadata = true,
         )
 
         block()
@@ -163,6 +164,7 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
             updatingManga,
             completed.load(),
             mangaToUpdate.size,
+            metadata = true,
         )
     }
 
@@ -171,6 +173,10 @@ class MetadataUpdateJob(private val context: Context, workerParams: WorkerParame
         private const val WORK_NAME_MANUAL = "MetadataUpdate"
 
         private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
+
+        fun stop(workManager: WorkManager) {
+            workManager.cancelAllWorkByTag(TAG)
+        }
 
         fun startNow(workManager: WorkManager): Boolean {
             if (workManager.isRunning(TAG)) {

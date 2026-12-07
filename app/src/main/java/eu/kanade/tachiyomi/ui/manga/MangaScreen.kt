@@ -53,6 +53,8 @@ import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.feature.migration.config.MigrationConfigScreen
@@ -92,6 +94,14 @@ class MangaScreen(
 
         val successState = state as MangaViewModel.State.Success
         val isHttpSource = remember { successState.source is HttpSource }
+        var canOpenComments by remember(successState.manga.id, successState.source) { mutableStateOf(false) }
+
+        LaunchedEffect(successState.manga.id, successState.source) {
+            val alignedSource = successState.source as? BaseAlignedMangaSource
+            alignedSource?.observeCommentsSupport(successState.manga.toSManga())
+                ?.flowOn(Dispatchers.IO)
+                ?.collect { canOpenComments = it }
+        }
 
         LaunchedEffect(successState.manga, viewModel.source) {
             if (isHttpSource) {
@@ -142,7 +152,7 @@ class MangaScreen(
             },
             onCommentsClicked = {
                 navigator.push(MangaCommentScreen(successState.manga.id, successState.manga.title))
-            }.takeIf { (successState.source as? BaseAlignedMangaSource)?.supportsComments == true },
+            }.takeIf { canOpenComments },
             onTagSearch = { scope.launch { performGenreSearch(navigator, it, viewModel.source!!) } },
             onFilterButtonClicked = viewModel::showSettingsDialog,
             onRefresh = viewModel::fetchAllFromSource,

@@ -4,8 +4,9 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.parser.Parser
 import java.io.Closeable
-import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.net.URLDecoder
 
 /**
  * Wrapper over ArchiveReader to load files in epub format.
@@ -43,7 +44,7 @@ class EpubReader(private val reader: ArchiveReader) : Closeable by reader {
             val metaDoc = meta.use { Jsoup.parse(it, null, "", Parser.xmlParser()) }
             val path = metaDoc.getElementsByTag("rootfile").first()?.attr("full-path")
             if (path != null) {
-                return path
+                return resolveZipPath("", path)
             }
         }
         return resolveZipPath("OEBPS", "content.opf")
@@ -53,7 +54,8 @@ class EpubReader(private val reader: ArchiveReader) : Closeable by reader {
      * Returns the package document where all the files are listed.
      */
     fun getPackageDocument(ref: String): Document {
-        return getInputStream(ref)!!.use { Jsoup.parse(it, null, "", Parser.xmlParser()) }
+        return (getInputStream(ref) ?: throw IOException("Missing EPUB package: $ref"))
+            .use { Jsoup.parse(it, null, "", Parser.xmlParser()) }
     }
 
     /**
@@ -76,7 +78,8 @@ class EpubReader(private val reader: ArchiveReader) : Closeable by reader {
         val basePath = getParentDirectory(packageHref)
         pages.forEach { page ->
             val entryPath = resolveZipPath(basePath, page)
-            val document = getInputStream(entryPath)!!.use { Jsoup.parse(it, null, "") }
+            val document = (getInputStream(entryPath) ?: throw IOException("Missing EPUB page: $entryPath"))
+                .use { Jsoup.parse(it, null, "") }
             val imageBasePath = getParentDirectory(entryPath)
 
             document.allElements.forEach {
@@ -107,19 +110,7 @@ class EpubReader(private val reader: ArchiveReader) : Closeable by reader {
      * Resolves a zip path from base and relative components and a path separator.
      */
     private fun resolveZipPath(basePath: String, relativePath: String): String {
-        if (relativePath.startsWith(pathSeparator)) {
-            // Path is absolute, so return as-is.
-            return relativePath
-        }
-
-        var fixedBasePath = basePath.replace(pathSeparator, File.separator)
-        if (!fixedBasePath.startsWith(File.separator)) {
-            fixedBasePath = "${File.separator}$fixedBasePath"
-        }
-
-        val fixedRelativePath = relativePath.replace(pathSeparator, File.separator)
-        val resolvedPath = File(fixedBasePath, fixedRelativePath).canonicalPath
-        return resolvedPath.replace(File.separator, pathSeparator).substring(1)
+        return resolveEpubPath(basePath, relativePath, pathSeparator)
     }
 
     /**
@@ -133,4 +124,20 @@ class EpubReader(private val reader: ArchiveReader) : Closeable by reader {
             ""
         }
     }
+}
+
+internal fun resolveEpubPath(basePath: String, reference: String, separator: String = "/"): String {
+    // EPUB references are URI paths; '+' is a literal character, not form-encoded whitespace.
+    val path = URLDecoder.decode(reference.substringBefore('#').substringBefore('?').replace("+", "%2B"), "UTF-8")
+        .replace(separator, "/")
+    val combined = if (path.startsWith('/')) path else "${basePath.replace(separator, "/")}/$path"
+    val components = mutableListOf<String>()
+    combined.split('/').forEach {
+        when (it) {
+            "", "." -> Unit
+            ".." -> if (components.isNotEmpty()) components.removeAt(components.lastIndex)
+            else -> components.add(it)
+        }
+    }
+    return components.joinToString(separator)
 }

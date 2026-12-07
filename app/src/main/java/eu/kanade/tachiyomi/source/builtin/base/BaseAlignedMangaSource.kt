@@ -10,6 +10,8 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 
 /**
@@ -35,6 +37,8 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
 
     protected fun categoryOptions(factory: () -> Filter.Select<String>): List<AlignedSourceCategory> =
         buildSourceCategories(::getFilterList, factory)
+
+    open fun snapshotFilters(filters: FilterList): FilterList = copyFilterStates(filters, getFilterList())
 
     /**
      * 是否强制要求登录才能浏览（例如 PicACG 需要，JMComic 支持访客免登）。
@@ -92,6 +96,16 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
      * 该 API 是否支持漫画评论功能。
      */
     open val supportsComments: Boolean get() = false
+
+    /**
+     * Whether comments should be exposed for this particular manga.
+     * Sources with per-manga comment restrictions can override this after loading details.
+     */
+    open suspend fun supportsCommentsFor(manga: SManga): Boolean = supportsComments
+
+    open fun observeCommentsSupport(manga: SManga): Flow<Boolean> = flow {
+        emit(supportsCommentsFor(manga))
+    }
 
     /**
      * 当前是否可以发表评论（通常需登录）。
@@ -180,7 +194,9 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
         MangasPage(result.mangas, result.hasNextPage)
     }
 
-    override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage = withContext(Dispatchers.IO) {
+    override suspend fun getSearchManga(page: Int, query: String, filters: FilterList): MangasPage = withContext(
+        Dispatchers.IO,
+    ) {
         val result = fetchSearchComics(page, query, filters)
         MangasPage(result.mangas, result.hasNextPage)
     }
@@ -341,7 +357,9 @@ private fun formatRelativeCommentTime(epochMillis: Long): String {
 
     // 服务器时钟微弱超前 (< 5分钟) 视作刚刚
     if (diff < 0) {
-        return if (diff > -300_000L) "刚刚" else {
+        return if (diff > -300_000L) {
+            "刚刚"
+        } else {
             val fmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
             commentTime.format(fmt)
         }

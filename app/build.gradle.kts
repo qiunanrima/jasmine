@@ -29,6 +29,9 @@ if (Config.includeTelemetry) {
 }
 
 val keystorePropertiesFile = layout.settingsDirectory.file("keystore.properties").asFile
+val updateRepository = providers.gradleProperty("updateRepository").orElse("qiunanrima/mihon").get().also {
+    require(it.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))) { "Invalid updateRepository: $it" }
+}
 
 android {
     namespace = "eu.kanade.tachiyomi"
@@ -36,11 +39,12 @@ android {
     defaultConfig {
         applicationId = "com.jasmine"
 
-        versionCode = 30
-        versionName = "0.20.4"
+        versionCode = 31
+        versionName = "0.20.5"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
+        buildConfigField("String", "UPDATE_REPOSITORY", "\"$updateRepository\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -118,6 +122,11 @@ android {
     }
 
     sourceSets {
+        if (Config.enableUpdater) {
+            buildTypes.forEach { buildType ->
+                getByName(buildType.name).manifest.srcFile("src/updater/AndroidManifest.xml")
+            }
+        }
         getByName("nightly").res.directories.add("src/debug/res")
         getByName("benchmark").res.directories.add("src/debug/res")
     }
@@ -344,6 +353,7 @@ dependencies {
     implementation(libs.leakCanary.plumber)
 
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.sqldelight.sqliteDriver)
 }
 
 val latestCommitCount = getLatestCommitCount()

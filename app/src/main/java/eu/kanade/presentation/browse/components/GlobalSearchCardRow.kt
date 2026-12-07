@@ -39,7 +39,7 @@ fun GlobalSearchCardRow(
         contentPadding = PaddingValues(MaterialTheme.padding.small),
         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
     ) {
-        items(titles) {
+        items(titles.distinctBy { it.source to it.url }, key = { "${it.source}:${it.url}" }) {
             val title by getManga(it)
             MangaItem(
                 title = title.title,

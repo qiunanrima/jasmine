@@ -2,6 +2,7 @@ package eu.kanade.domain.track.interactor
 
 import dev.zacsweers.metro.Inject
 import eu.kanade.domain.track.model.toDbTrack
+import eu.kanade.domain.track.model.toDomainTrack
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.Tracker
 import logcat.LogPriority
@@ -43,9 +44,9 @@ class SyncChapterProgressWithTrack(
         val updatedTrack = remoteTrack.copy(lastChapterRead = lastRead)
 
         try {
-            tracker.update(updatedTrack.toDbTrack())
+            val result = tracker.update(updatedTrack.toDbTrack()).toDomainTrack(updatedTrack)
             updateChapter.awaitAll(chapterUpdates)
-            insertTrack.await(updatedTrack)
+            insertTrack.await(result)
         } catch (e: Throwable) {
             logcat(LogPriority.WARN, e)
         }

@@ -168,6 +168,7 @@ class MangaViewModel(
 
     private val selectedPositions: Array<Int> = arrayOf(-1, -1) // first and last selected index in list
     private val selectedChapterIds: HashSet<Long> = HashSet()
+    private val chapterSelection = MangaChapterSelection(selectedChapterIds, selectedPositions)
 
     /**
      * Helper function to update the UI state only if it's currently in success state
@@ -348,7 +349,9 @@ class MangaViewModel(
                 // Remove from library
                 if (updateManga.awaitUpdateFavorite(manga.id, false)) {
                     val currentSource = state.source
-                    if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites && currentSource.isUserLoggedIn) {
+                    if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites &&
+                        currentSource.isUserLoggedIn
+                    ) {
                         runCatching { currentSource.removeFavoriteComic(manga.url) }
                     }
                     // Remove covers and update last modified in db
@@ -399,7 +402,9 @@ class MangaViewModel(
                 }
 
                 // 若图源支持远程收藏且已登录，调用 API 加入远程收藏夹
-                if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites && currentSource.isUserLoggedIn) {
+                if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites &&
+                    currentSource.isUserLoggedIn
+                ) {
                     runCatching {
                         currentSource.addFavoriteComic(manga.url)
                     }
@@ -491,7 +496,9 @@ class MangaViewModel(
         viewModelScope.launchIO {
             updateManga.awaitUpdateFavorite(manga.id, true)
             val currentSource = sourceManager.get(manga.source)
-            if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites && currentSource.isUserLoggedIn) {
+            if (currentSource is BaseAlignedMangaSource && currentSource.supportsFavorites &&
+                currentSource.isUserLoggedIn
+            ) {
                 runCatching { currentSource.addFavoriteComic(manga.url) }
             }
         }
@@ -979,60 +986,7 @@ class MangaViewModel(
         fromLongPress: Boolean = false,
     ) {
         updateSuccessState { successState ->
-            val newChapters = successState.processedChapters.toMutableList().apply {
-                val selectedIndex = successState.processedChapters.indexOfFirst { it.id == item.chapter.id }
-                if (selectedIndex < 0) return@apply
-
-                val selectedItem = get(selectedIndex)
-                if ((selectedItem.selected && selected) || (!selectedItem.selected && !selected)) return@apply
-
-                val firstSelection = none { it.selected }
-                set(selectedIndex, selectedItem.copy(selected = selected))
-                selectedChapterIds.addOrRemove(item.id, selected)
-
-                if (selected && fromLongPress) {
-                    if (firstSelection) {
-                        selectedPositions[0] = selectedIndex
-                        selectedPositions[1] = selectedIndex
-                    } else {
-                        // Try to select the items in-between when possible
-                        val range: IntRange
-                        if (selectedIndex < selectedPositions[0]) {
-                            range = selectedIndex + 1..<selectedPositions[0]
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            range = (selectedPositions[1] + 1)..<selectedIndex
-                            selectedPositions[1] = selectedIndex
-                        } else {
-                            // Just select itself
-                            range = IntRange.EMPTY
-                        }
-
-                        range.forEach {
-                            val inbetweenItem = get(it)
-                            if (!inbetweenItem.selected) {
-                                selectedChapterIds.add(inbetweenItem.id)
-                                set(it, inbetweenItem.copy(selected = true))
-                            }
-                        }
-                    }
-                } else if (!fromLongPress) {
-                    if (!selected) {
-                        if (selectedIndex == selectedPositions[0]) {
-                            selectedPositions[0] = indexOfFirst { it.selected }
-                        } else if (selectedIndex == selectedPositions[1]) {
-                            selectedPositions[1] = indexOfLast { it.selected }
-                        }
-                    } else {
-                        if (selectedIndex < selectedPositions[0]) {
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            selectedPositions[1] = selectedIndex
-                        }
-                    }
-                }
-            }
-            successState.copy(chapters = newChapters)
+            chapterSelection.toggle(successState, item, selected, fromLongPress)
         }
     }
 

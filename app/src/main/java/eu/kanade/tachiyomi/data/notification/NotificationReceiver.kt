@@ -5,11 +5,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.core.net.toUri
 import dev.zacsweers.metro.Inject
 import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreJob
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.library.LibraryUpdateJob
+import eu.kanade.tachiyomi.data.library.MetadataUpdateJob
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.util.system.cancelNotification
@@ -18,14 +18,17 @@ import eu.kanade.tachiyomi.util.system.notificationManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.workManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import logcat.LogPriority
 import mihon.app.di.appGraph
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.chapter.interactor.GetChapter
-import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.Chapter
-import tachiyomi.domain.chapter.model.toChapterUpdate
+import tachiyomi.domain.chapter.model.ChapterUpdate
+import tachiyomi.domain.chapter.repository.ChapterRepository
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.model.Manga
@@ -44,7 +47,7 @@ class NotificationReceiver : BroadcastReceiver() {
 
     @Inject private lateinit var getChapter: GetChapter
 
-    @Inject private lateinit var updateChapter: UpdateChapter
+    @Inject private lateinit var chapterRepository: ChapterRepository
 
     @Inject private lateinit var downloadManager: DownloadManager
 
@@ -64,12 +67,6 @@ class NotificationReceiver : BroadcastReceiver() {
             ACTION_PAUSE_DOWNLOADS -> downloadManager.pauseDownloads()
             // Clear the download queue
             ACTION_CLEAR_DOWNLOADS -> downloadManager.clearQueue()
-            // Launch share activity and dismiss notification
-            ACTION_SHARE_IMAGE ->
-                shareImage(
-                    context,
-                    intent.getStringExtra(EXTRA_URI)!!.toUri(),
-                )
             // Share backup file
             ACTION_SHARE_BACKUP ->
                 shareFile(
@@ -80,6 +77,7 @@ class NotificationReceiver : BroadcastReceiver() {
             ACTION_CANCEL_RESTORE -> cancelRestore(context)
             // Cancel library update and dismiss notification
             ACTION_CANCEL_LIBRARY_UPDATE -> cancelLibraryUpdate(context)
+            ACTION_CANCEL_METADATA_UPDATE -> MetadataUpdateJob.stop(context.workManager)
             // Open reader activity
             ACTION_OPEN_CHAPTER -> {
                 openChapter(
@@ -97,7 +95,17 @@ class NotificationReceiver : BroadcastReceiver() {
                 val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL) ?: return
                 val mangaId = intent.getLongExtra(EXTRA_MANGA_ID, -1)
                 if (mangaId > -1) {
-                    markAsRead(urls, mangaId)
+                    val pendingResult = goAsync()
+                    launchIO {
+                        try {
+                            markAsRead(urls, mangaId)
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            logcat(LogPriority.ERROR, e)
+                        } finally {
+                            pendingResult.finish()
+                        }
+                    }
                 }
             }
             // Download manga chapters
@@ -122,16 +130,6 @@ class NotificationReceiver : BroadcastReceiver() {
      */
     private fun dismissNotification(context: Context, notificationId: Int) {
         context.cancelNotification(notificationId)
-    }
-
-    /**
-     * Called to start share intent to share image
-     *
-     * @param context context of application
-     * @param uri path of file
-     */
-    private fun shareImage(context: Context, uri: Uri) {
-        context.startActivity(uri.toShareIntent(context))
     }
 
     /**
@@ -188,24 +186,18 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param chapterUrls URLs of chapter to mark as read
      * @param mangaId id of manga
      */
-    private fun markAsRead(chapterUrls: Array<String>, mangaId: Long) {
-        launchIO {
-            val toUpdate = chapterUrls.mapNotNull { getChapter.await(it, mangaId) }
-                .map {
-                    val chapter = it.copy(read = true)
-                    if (downloadPreferences.removeAfterMarkedAsRead.get()) {
-                        val manga = getManga.await(mangaId)
-                        if (manga != null) {
-                            val source = sourceManager.get(manga.source)
-                            if (source != null) {
-                                downloadManager.deleteChapters(listOf(it), manga, source)
-                            }
-                        }
-                    }
-                    chapter.toChapterUpdate()
-                }
-            updateChapter.awaitAll(toUpdate)
-        }
+    internal suspend fun markAsRead(chapterUrls: Array<String>, mangaId: Long) {
+        val chapters = chapterUrls.mapNotNull { getChapter.await(it, mangaId) }
+            .distinctBy { it.id }
+            .map { it.copy(read = true) }
+        if (chapters.isEmpty()) return
+
+        // UpdateChapter swallows persistence failures; deletion requires a successful transaction.
+        chapterRepository.updateAll(chapters.map { ChapterUpdate(id = it.id, read = true) })
+        if (!downloadPreferences.removeAfterMarkedAsRead.get()) return
+        val manga = getManga.await(mangaId) ?: return
+        val source = sourceManager.get(manga.source) ?: return
+        downloadManager.deleteChapters(chapters, manga, source)
     }
 
     /**
@@ -225,13 +217,12 @@ class NotificationReceiver : BroadcastReceiver() {
     companion object {
         private const val NAME = "NotificationReceiver"
 
-        private const val ACTION_SHARE_IMAGE = "$ID.$NAME.SHARE_IMAGE"
-
         private const val ACTION_SHARE_BACKUP = "$ID.$NAME.SEND_BACKUP"
 
         private const val ACTION_CANCEL_RESTORE = "$ID.$NAME.CANCEL_RESTORE"
 
         private const val ACTION_CANCEL_LIBRARY_UPDATE = "$ID.$NAME.CANCEL_LIBRARY_UPDATE"
+        private const val ACTION_CANCEL_METADATA_UPDATE = "$ID.$NAME.CANCEL_METADATA_UPDATE"
 
         private const val ACTION_MARK_AS_READ = "$ID.$NAME.MARK_AS_READ"
         private const val ACTION_OPEN_CHAPTER = "$ID.$NAME.ACTION_OPEN_CHAPTER"
@@ -367,17 +358,13 @@ class NotificationReceiver : BroadcastReceiver() {
          *
          * @param context context of application
          * @param uri location path of file
-         * @param notificationId id of notification
          * @return [PendingIntent]
          */
-        internal fun shareImagePendingBroadcast(context: Context, uri: Uri): PendingIntent {
-            val intent = Intent(context, NotificationReceiver::class.java).apply {
-                action = ACTION_SHARE_IMAGE
-                putExtra(EXTRA_URI, uri.toString())
-            }
-            return PendingIntent.getBroadcast(
+        internal fun shareImagePendingActivity(context: Context, uri: Uri): PendingIntent {
+            val intent = uri.toShareIntent(context)
+            return PendingIntent.getActivity(
                 context,
-                0,
+                uri.hashCode(),
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -504,6 +491,18 @@ class NotificationReceiver : BroadcastReceiver() {
         internal fun cancelLibraryUpdatePendingBroadcast(context: Context): PendingIntent {
             val intent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_CANCEL_LIBRARY_UPDATE
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        internal fun cancelMetadataUpdatePendingBroadcast(context: Context): PendingIntent {
+            val intent = Intent(context, NotificationReceiver::class.java).apply {
+                action = ACTION_CANCEL_METADATA_UPDATE
             }
             return PendingIntent.getBroadcast(
                 context,

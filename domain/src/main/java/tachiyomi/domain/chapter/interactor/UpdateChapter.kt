@@ -11,6 +11,11 @@ class UpdateChapter(
     private val chapterRepository: ChapterRepository,
 ) {
 
+    /** Updates a chapter while allowing callers to handle persistence failures. */
+    suspend fun awaitOrThrow(chapterUpdate: ChapterUpdate) {
+        chapterRepository.update(chapterUpdate)
+    }
+
     suspend fun await(chapterUpdate: ChapterUpdate) {
         try {
             chapterRepository.update(chapterUpdate)

@@ -365,7 +365,10 @@ class UpdatesViewModel(
         if ((item.update.chapterId in currentSelection) == selected) return
 
         // Off the visible items, not the id set, which can retain ids filtered out of the list
-        val firstSelection = items.none { it.selected }
+        // Recompute against the current visible list: stored positions become stale after filtering.
+        selectedPositions[0] = items.indexOfFirst { it.update.chapterId in currentSelection }
+        selectedPositions[1] = items.indexOfLast { it.update.chapterId in currentSelection }
+        val firstSelection = selectedPositions[0] < 0
         val newSelection = currentSelection.toHashSet()
         newSelection.addOrRemove(item.update.chapterId, selected)
 

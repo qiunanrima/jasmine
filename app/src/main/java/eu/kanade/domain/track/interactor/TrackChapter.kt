@@ -23,28 +23,45 @@ class TrackChapter(
     private val delayedTrackingStore: DelayedTrackingStore,
 ) {
 
-    suspend fun await(context: Context, mangaId: Long, chapterNumber: Double, setupJobOnFailure: Boolean = true) {
+    suspend fun await(
+        context: Context,
+        mangaId: Long,
+        chapterNumber: Double,
+        setupJobOnFailure: Boolean = true,
+        queuedItem: DelayedTrackingStore.DelayedTrackingItem? = null,
+    ) {
         withNonCancellableContext {
             val tracks = getTracks.await(mangaId)
             if (tracks.isEmpty()) return@withNonCancellableContext
 
             tracks.mapNotNull { track ->
+                if (queuedItem != null && !queuedItem.matches(track)) return@mapNotNull null
                 val service = trackerManager.get(track.trackerId)
-                if (service == null || !service.isLoggedIn || chapterNumber <= track.lastChapterRead) {
+                if (chapterNumber <= track.lastChapterRead) {
+                    delayedTrackingStore.remove(track, track.lastChapterRead)
+                    return@mapNotNull null
+                }
+                if (service == null || !service.isLoggedIn) {
                     return@mapNotNull null
                 }
 
                 async {
                     runCatching {
                         try {
-                            val updatedTrack = service.refresh(track.toDbTrack())
+                            val refreshedTrack = service.refresh(track.toDbTrack())
                                 .toDomainTrack(idRequired = true)!!
-                                .copy(lastChapterRead = chapterNumber)
-                            service.update(updatedTrack.toDbTrack(), true)
-                            insertTrack.await(updatedTrack)
-                            delayedTrackingStore.remove(track.id)
+                            var updatedTrack = refreshedTrack.copy(
+                                lastChapterRead = maxOf(refreshedTrack.lastChapterRead, chapterNumber),
+                            )
+                            if (updatedTrack.lastChapterRead > refreshedTrack.lastChapterRead) {
+                                updatedTrack =
+                                    service.update(updatedTrack.toDbTrack(), true).toDomainTrack(updatedTrack)
+                            }
+                            if (insertTrack.awaitIfTargetUnchanged(track, updatedTrack)) {
+                                delayedTrackingStore.remove(track, updatedTrack.lastChapterRead)
+                            }
                         } catch (e: Exception) {
-                            delayedTrackingStore.add(track.id, chapterNumber)
+                            delayedTrackingStore.add(track, chapterNumber)
                             if (setupJobOnFailure) {
                                 DelayedTrackingUpdateJob.setupTask(context)
                             }

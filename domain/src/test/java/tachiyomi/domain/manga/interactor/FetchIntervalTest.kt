@@ -1,14 +1,21 @@
 package tachiyomi.domain.manga.interactor
 
 import io.kotest.matchers.shouldBe
+import io.mockk.coEvery
 import io.mockk.mockk
+import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.parallel.Execution
 import org.junit.jupiter.api.parallel.ExecutionMode
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.manga.model.Manga
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -26,6 +33,53 @@ class FetchIntervalTest {
     )
 
     private val fetchInterval = FetchInterval(mockk())
+
+    @ParameterizedTest
+    @CsvSource("10, 7, 14", "100, 7, 112", "300, 7, 308", "100, -7, 105")
+    fun `next update follows effective interval and remains in the future`(
+        elapsedDays: Int,
+        interval: Int,
+        nextDay: Int,
+    ) = runTest {
+        val getChapters = mockk<GetChaptersByMangaId>()
+        coEvery { getChapters.await(any(), true) } returns emptyList()
+        val start = testTime.toInstant(testTimeZone)
+        val now = (start + elapsedDays.days).toLocalDateTime(testTimeZone)
+        val manga = Manga.create().copy(
+            id = 1,
+            lastUpdate = start.toEpochMilliseconds(),
+            fetchInterval = interval,
+        )
+
+        val update = FetchInterval(getChapters).toMangaUpdate(
+            manga,
+            now,
+            testTimeZone,
+            fetchInterval.getWindow(now.date, testTimeZone),
+        )
+
+        update.nextUpdate shouldBe (start + nextDay.days).toEpochMilliseconds()
+        update.fetchInterval shouldBe interval
+    }
+
+    @Test
+    fun `existing next update within grace window is retained`() = runTest {
+        val getChapters = mockk<GetChaptersByMangaId>()
+        coEvery { getChapters.await(any(), true) } returns emptyList()
+        val start = testTime.toInstant(testTimeZone)
+        val now = (start + 100.days).toLocalDateTime(testTimeZone)
+        val scheduled = (start + 101.days).toEpochMilliseconds()
+        val manga = Manga.create().copy(id = 1, lastUpdate = start.toEpochMilliseconds(), nextUpdate = scheduled)
+
+        val update = FetchInterval(getChapters).toMangaUpdate(
+            manga,
+            now,
+            testTimeZone,
+            fetchInterval.getWindow(now.date, testTimeZone),
+        )
+
+        update.nextUpdate shouldBe scheduled
+    }
 
     @Test
     fun `returns default interval of 7 days when not enough distinct days`() {

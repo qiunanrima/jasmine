@@ -82,6 +82,11 @@ SELECT *
 FROM mangas
 WHERE favorite = 1;
 
+getMangaBySource:
+SELECT *
+FROM mangas
+WHERE source = :sourceId;
+
 getReadMangaNotInLibrary:
 SELECT *
 FROM mangas

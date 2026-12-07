@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.ui.reader.loader
 
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.database.models.toDomainChapter
+import eu.kanade.tachiyomi.source.builtin.fourkhd.FourKhdSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
@@ -41,6 +42,11 @@ internal class HttpPageLoader(
 
     private val preloadSize = 4
 
+    private val pageListCacheVersion = if (source is FourKhdSource) FourKhdSource.PAGE_LIST_CACHE_VERSION else 0
+
+    @Volatile
+    private var refreshedPageList: List<Page>? = null
+
     init {
         scope.launchIO {
             flow {
@@ -66,7 +72,7 @@ internal class HttpPageLoader(
      */
     override suspend fun getPages(): List<ReaderPage> {
         val pages = try {
-            chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!)
+            chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!, pageListCacheVersion)
         } catch (e: Throwable) {
             if (e is CancellationException) {
                 throw e
@@ -116,7 +122,7 @@ internal class HttpPageLoader(
      * Retries a page. This method is only called from user interaction on the viewer.
      */
     override fun retryPage(page: ReaderPage) {
-        if (page.status is Page.State.Error) {
+        if (page.status is Page.State.Error || page.status == Page.State.Ready) {
             page.status = Page.State.Queue
         }
         queue.offer(PriorityPage(page, PriorityPage.RETRY))
@@ -132,8 +138,12 @@ internal class HttpPageLoader(
             launchIO {
                 try {
                     // Convert to pages without reader information
-                    val pagesToSave = pages.map { Page(it.index, it.url, it.imageUrl) }
-                    chapterCache.putPageListToCache(chapter.chapter.toDomainChapter()!!, pagesToSave)
+                    val pagesToSave = refreshedPageList ?: pages.map { Page(it.index, it.url, it.imageUrl) }
+                    chapterCache.putPageListToCache(
+                        chapter.chapter.toDomainChapter()!!,
+                        pagesToSave,
+                        pageListCacheVersion,
+                    )
                 } catch (e: Throwable) {
                     if (e is CancellationException) {
                         throw e
@@ -172,12 +182,28 @@ internal class HttpPageLoader(
      */
     private suspend fun internalLoadPage(page: ReaderPage, force: Boolean) {
         try {
+            if (force && source is FourKhdSource) {
+                // Explicit retries get one fresh page table; automatic subscriptions never loop here.
+                page.status = Page.State.LoadPage
+                val refreshed = source.getPageList(chapter.chapter)
+                val current = chapter.pages ?: error("Chapter pages are unavailable")
+                check(refreshed.isNotEmpty()) { "Gallery returned no pages" }
+                check(refreshed.all { !it.imageUrl.isNullOrBlank() }) { "Gallery returned an empty image address" }
+                refreshedPageList = refreshed
+                chapterCache.putPageListToCache(chapter.chapter.toDomainChapter()!!, refreshed, pageListCacheVersion)
+                check(refreshed.size == current.size) { "Gallery pages changed; reopen this chapter" }
+                current.forEachIndexed { index, readerPage -> readerPage.imageUrl = refreshed[index].imageUrl }
+            }
             if (page.imageUrl.isNullOrEmpty()) {
                 page.status = Page.State.LoadPage
                 page.imageUrl = source.getImageUrl(page)
             }
             val imageUrl = page.imageUrl!!
 
+            if (force) {
+                // A Ready page can still contain an undecodable cached response.
+                chapterCache.getImageFile(imageUrl).delete()
+            }
             if (force || !chapterCache.isImageInCache(imageUrl)) {
                 page.status = Page.State.DownloadImage
                 val imageResponse = source.getImage(page)

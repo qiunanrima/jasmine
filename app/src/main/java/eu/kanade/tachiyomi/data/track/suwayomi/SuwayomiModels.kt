@@ -2,6 +2,11 @@ package eu.kanade.tachiyomi.data.track.suwayomi
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import java.io.IOException
 
 enum class MangaStatus(
     val rawValue: String,
@@ -37,7 +42,11 @@ data class MangaFragment(
     @Serializable
     data class Chapters(
         val totalCount: Int,
+        val nodes: List<ChapterNumber>,
     )
+
+    @Serializable
+    data class ChapterNumber(val chapterNumber: Double)
 
     @Serializable
     data class LatestUploadedChapter(
@@ -86,3 +95,16 @@ data class GetMangaUnreadChaptersResult(
 data class GetMangaUnreadChaptersData(
     @SerialName("chapters") val entry: GetMangaUnreadChaptersEntry,
 )
+
+internal fun JsonObject.requireGraphQLData(vararg fields: String): JsonObject {
+    val errors = this["errors"]
+    if (errors != null && errors != JsonNull && (errors !is JsonArray || errors.isNotEmpty())) {
+        throw IOException("Suwayomi GraphQL error: $errors")
+    }
+    val data = this["data"]?.takeUnless { it == JsonNull }?.jsonObject
+        ?: throw IOException("Suwayomi GraphQL response has no data")
+    if (fields.any { data[it] == null || data[it] == JsonNull }) {
+        throw IOException("Suwayomi GraphQL response is missing ${fields.joinToString()}")
+    }
+    return data
+}

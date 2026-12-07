@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.track.kavita
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.jsonMime
@@ -134,6 +135,7 @@ class KavitaApi(
                     if (it.code == 204) {
                         return 0.0
                     }
+                    throw HttpException(it.code)
                 }
             }
         } catch (e: Exception) {
@@ -142,7 +144,6 @@ class KavitaApi(
             }
             throw e
         }
-        return 0.0
     }
 
     suspend fun getTrackSearch(url: String): TrackSearch = withIOContext {

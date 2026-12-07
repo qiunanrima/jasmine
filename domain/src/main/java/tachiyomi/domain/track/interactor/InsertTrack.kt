@@ -11,6 +11,11 @@ class InsertTrack(
     private val trackRepository: TrackRepository,
 ) {
 
+    // Propagate persistence failures so tracking uploads remain queued for retry.
+    suspend fun awaitIfTargetUnchanged(expected: Track, track: Track): Boolean {
+        return trackRepository.updateIfTargetUnchanged(expected, track)
+    }
+
     suspend fun await(track: Track) {
         try {
             trackRepository.insert(track)

@@ -82,7 +82,7 @@ class SaveImageNotifier(private val context: Context) {
             addAction(
                 R.drawable.ic_share_24dp,
                 context.stringResource(MR.strings.action_share),
-                NotificationReceiver.shareImagePendingBroadcast(context, uri),
+                NotificationReceiver.shareImagePendingActivity(context, uri),
             )
 
             updateNotification()

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -33,6 +34,8 @@ interface SecureActivityDelegate {
          */
         var requireUnlock = true
 
+        private var lastClosedElapsedRealtime: Long? = null
+
         fun onApplicationStopped(context: Context) {
             val preferences = context.appGraph.securityPreferences
             if (!preferences.useAuthenticator.get()) return
@@ -42,7 +45,7 @@ interface SecureActivityDelegate {
                 if (requireUnlock) return
                 // Save app close time if lock is delayed
                 if (preferences.lockAppAfter.get() > 0) {
-                    preferences.lastAppClosed.set(System.currentTimeMillis())
+                    lastClosedElapsedRealtime = SystemClock.elapsedRealtime()
                 }
             }
         }
@@ -61,15 +64,20 @@ interface SecureActivityDelegate {
                 requireUnlock = when (val lockDelay = preferences.lockAppAfter.get()) {
                     -1 -> false // Never
                     0 -> true // Always
-                    else -> lastClosedPref.get() + lockDelay * 60_000 <= System.currentTimeMillis()
+                    else -> lastClosedElapsedRealtime?.let {
+                        SystemClock.elapsedRealtime() - it >= lockDelay * 60_000L
+                    } ?: true
                 }
             }
 
+            lastClosedElapsedRealtime = null
+            // Remove timestamps saved by older versions; elapsed time is only valid in this process.
             lastClosedPref.delete()
         }
 
         fun unlock() {
             requireUnlock = false
+            lastClosedElapsedRealtime = null
         }
     }
 }

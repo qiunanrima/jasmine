@@ -35,13 +35,15 @@ class DownloadStore(
     /**
      * Counter used to keep the queue order.
      */
-    private var counter = 0
+    private var counter = preferences.all.values.mapNotNull { (it as? String)?.let(::deserialize) }
+        .maxOfOrNull { it.order }?.plus(1) ?: 0
 
     /**
      * Adds a list of downloads to the store.
      *
      * @param downloads the list of downloads to add.
      */
+    @Synchronized
     fun addAll(downloads: List<Download>) {
         preferences.edit {
             downloads.forEach { putString(getKey(it), serialize(it)) }
@@ -53,6 +55,7 @@ class DownloadStore(
      *
      * @param download the download to remove.
      */
+    @Synchronized
     fun remove(download: Download) {
         preferences.edit {
             remove(getKey(download))
@@ -64,6 +67,7 @@ class DownloadStore(
      *
      * @param downloads the download to remove.
      */
+    @Synchronized
     fun removeAll(downloads: List<Download>) {
         preferences.edit {
             downloads.forEach { remove(getKey(it)) }
@@ -73,6 +77,7 @@ class DownloadStore(
     /**
      * Removes all the downloads from the store.
      */
+    @Synchronized
     fun clear() {
         preferences.edit {
             clear()
@@ -92,27 +97,37 @@ class DownloadStore(
      * Returns the list of downloads to restore. It should be called in a background thread.
      */
     suspend fun restore(): List<Download> {
-        val objs = preferences.all
-            .mapNotNull { it.value as? String }
-            .mapNotNull { deserialize(it) }
-            .sortedBy { it.order }
+        val snapshot = synchronized(this) { preferences.all.toMap() }
+        val objs = snapshot.mapNotNull { (key, value) ->
+            (value as? String)?.let(::deserialize)?.let { key to it }
+        }.sortedBy { it.second.order }
 
-        val downloads = mutableListOf<Download>()
+        val downloads = mutableMapOf<String, Download>()
         if (objs.isNotEmpty()) {
             val cachedManga = mutableMapOf<Long, Manga?>()
-            for ((mangaId, chapterId) in objs) {
+            for ((key, obj) in objs) {
+                val (mangaId, chapterId) = obj
                 val manga = cachedManga.getOrPut(mangaId) {
                     getManga.await(mangaId)
                 } ?: continue
                 val source = sourceManager.get(manga.source) as? HttpSource ?: continue
                 val chapter = getChapter.await(chapterId) ?: continue
-                downloads.add(Download(source, manga, chapter))
+                if (chapter.mangaId != mangaId) continue
+                downloads[key] = Download(source, manga, chapter)
             }
         }
 
-        // Clear the store, downloads will be added again immediately.
-        clear()
-        return downloads
+        return synchronized(this) {
+            // Keep valid records throughout restore. Only prune unchanged, invalid snapshot entries;
+            // new downloads written while database lookups suspended must remain persisted.
+            val current = preferences.all
+            preferences.edit {
+                snapshot.forEach { (key, value) ->
+                    if (key !in downloads && current[key] == value) remove(key)
+                }
+            }
+            downloads.filterKeys { current[it] == snapshot[it] }.values.toList()
+        }
     }
 
     /**
@@ -121,7 +136,8 @@ class DownloadStore(
      * @param download the download to serialize.
      */
     private fun serialize(download: Download): String {
-        val obj = DownloadObject(download.manga.id, download.chapter.id, counter++)
+        val order = preferences.getString(getKey(download), null)?.let(::deserialize)?.order ?: counter++
+        val obj = DownloadObject(download.manga.id, download.chapter.id, order)
         return json.encodeToString(obj)
     }
 

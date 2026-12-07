@@ -47,10 +47,10 @@ import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.builtin.ehentai.EhentaiSource
 import eu.kanade.tachiyomi.source.builtin.picacg.PicacgSource
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel.Listing
 import eu.kanade.tachiyomi.ui.browse.source.favorites.BaseRemoteFavoritesScreen
 import eu.kanade.tachiyomi.ui.browse.source.favorites.PicacgFavoritesScreen
 import eu.kanade.tachiyomi.ui.browse.source.preferences.SourcePreferencesScreen
-import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel.Listing
 import eu.kanade.tachiyomi.ui.category.CategoryScreen
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen

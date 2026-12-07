@@ -17,5 +17,8 @@ interface TrackRepository {
 
     suspend fun insert(track: Track)
 
+    /** Updates an existing row only while its complete target identity still matches [expected]. */
+    suspend fun updateIfTargetUnchanged(expected: Track, track: Track): Boolean
+
     suspend fun insertAll(tracks: List<Track>)
 }

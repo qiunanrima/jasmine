@@ -156,28 +156,12 @@ class MangaRestorer(
                     ?: // New chapter
                     return@mapNotNull chapter
 
-                if (chapter.forComparison() == dbChapter.forComparison()) {
+                val updatedChapter = mergeRestoredChapter(chapter, dbChapter)
+                if (updatedChapter == dbChapter) {
                     // Same state; skip
                     return@mapNotNull null
                 }
 
-                // Update to an existing chapter
-                var updatedChapter = chapter
-                    .copyFrom(dbChapter)
-                    .copy(
-                        id = dbChapter.id,
-                        bookmark = chapter.bookmark || dbChapter.bookmark,
-                    )
-                if (dbChapter.read && !updatedChapter.read) {
-                    updatedChapter = updatedChapter.copy(
-                        read = true,
-                        lastPageRead = dbChapter.lastPageRead,
-                    )
-                } else if (updatedChapter.lastPageRead == 0L && dbChapter.lastPageRead != 0L) {
-                    updatedChapter = updatedChapter.copy(
-                        lastPageRead = dbChapter.lastPageRead,
-                    )
-                }
                 updatedChapter
             }
             .partition { it.id > 0 }
@@ -185,9 +169,6 @@ class MangaRestorer(
         insertNewChapters(newChapters)
         updateExistingChapters(existingChapters)
     }
-
-    private fun Chapter.forComparison() =
-        this.copy(id = 0L, mangaId = 0L, dateFetch = 0L, dateUpload = 0L, lastModifiedAt = 0L, version = 0L)
 
     private suspend fun insertNewChapters(chapters: List<Chapter>) {
         database.transaction {
@@ -219,6 +200,7 @@ class MangaRestorer(
                     url = null,
                     name = null,
                     scanlator = null,
+                    clearScanlator = false,
                     read = chapter.read,
                     bookmark = chapter.bookmark,
                     lastPageRead = chapter.lastPageRead,

@@ -1,6 +1,7 @@
 package tachiyomi.data.track
 
 import app.cash.sqldelight.async.coroutines.awaitAsList
+import app.cash.sqldelight.async.coroutines.awaitAsOne
 import app.cash.sqldelight.async.coroutines.awaitAsOneOrNull
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
@@ -56,6 +57,33 @@ class TrackRepositoryImpl(
 
     override suspend fun insertAll(tracks: List<Track>) {
         insertValues(*tracks.toTypedArray())
+    }
+
+    override suspend fun updateIfTargetUnchanged(expected: Track, track: Track): Boolean {
+        require(track.id == expected.id && track.mangaId == expected.mangaId && track.trackerId == expected.trackerId)
+        return database.transactionWithResult {
+            database.manga_syncQueries.updateIfTargetUnchanged(
+                remoteId = track.remoteId,
+                libraryId = track.libraryId,
+                title = track.title,
+                lastChapterRead = track.lastChapterRead,
+                totalChapters = track.totalChapters,
+                status = track.status,
+                score = track.score,
+                remoteUrl = track.remoteUrl,
+                startDate = track.startDate,
+                finishDate = track.finishDate,
+                private = track.private,
+                expectedId = expected.id,
+                expectedMangaId = expected.mangaId,
+                expectedSyncId = expected.trackerId,
+                expectedRemoteId = expected.remoteId,
+                expectedLibraryId = expected.libraryId,
+                expectedRemoteUrl = expected.remoteUrl,
+            )
+            // Read changes() on the same connection, before another transaction can write.
+            database.manga_syncQueries.getTrackUpdateCount().awaitAsOne() == 1L
+        }
     }
 
     private suspend fun insertValues(vararg tracks: Track) {

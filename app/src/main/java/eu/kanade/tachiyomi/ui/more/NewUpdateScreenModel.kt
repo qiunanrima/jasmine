@@ -1,7 +1,6 @@
 package eu.kanade.tachiyomi.ui.more
 
 import android.content.Context
-import android.content.Intent
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,7 +12,6 @@ import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactory
 import dev.zacsweers.metrox.viewmodel.ManualViewModelAssistedFactoryKey
 import eu.kanade.tachiyomi.network.GET
-import tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.ProgressListener
 import eu.kanade.tachiyomi.network.awaitSuccess
@@ -30,6 +28,7 @@ import logcat.LogPriority
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
+import java.util.UUID
 
 @AssistedInject
 class NewUpdateScreenModel(
@@ -49,8 +48,11 @@ class NewUpdateScreenModel(
         fun create(changelogInfo: String, downloadLink: String): NewUpdateScreenModel
     }
 
-    private val apkFile: File
-        get() = File(context.externalCacheDir, "update.apk")
+    // A cancelled screen can finish a blocking copy after another screen has started.
+    // Each instance owns its file so late writes and cleanup cannot affect another download.
+    private val apkFile: File by lazy {
+        File(context.externalCacheDir ?: context.cacheDir, "jasmine-update-${UUID.randomUUID()}.apk")
+    }
 
     private var downloadJob: Job? = null
 
@@ -63,6 +65,7 @@ class NewUpdateScreenModel(
                 withIOContext { downloadApk() }
                 state.update { it.copy(downloadProgress = 100, stage = Stage.Downloaded) }
             } catch (e: CancellationException) {
+                apkFile.delete()
                 throw e
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
@@ -91,16 +94,16 @@ class NewUpdateScreenModel(
             }
         }
 
-        val response = network.client.newCachelessCallWithProgress(GET(downloadLink), progressListener).awaitSuccess()
-        response.body.source().saveTo(apkFile)
+        network.client.newCachelessCallWithProgress(
+            GET(downloadLink),
+            progressListener,
+        ).awaitSuccess().use { response ->
+            response.body.source().saveTo(apkFile)
+        }
     }
 
     fun installUpdate() {
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkFile.getUriCompat(context), Constants.APK_MIME)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
-        }
-        context.startActivity(intent)
+        context.startActivity(UpdateInstallActivity.newIntent(context, apkFile.getUriCompat(context)))
     }
 
     @Immutable

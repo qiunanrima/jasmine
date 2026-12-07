@@ -12,8 +12,10 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.source.sourcePreferences
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addAll
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -23,6 +25,7 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.source.service.SourceManager
 import uy.kohesive.injekt.injectLazy
 import java.security.MessageDigest
+import kotlin.math.ceil
 
 class SuwayomiApi(
     private val trackerId: Long,
@@ -66,8 +69,9 @@ class SuwayomiApi(
                 ),
             )
                 .awaitSuccess()
-                .parseAs<GetMangaResult>()
-                .data
+                .parseAs<JsonObject>()
+                .requireGraphQLData("manga")
+                .let { decodeFromJsonElement<GetMangaData>(it) }
                 .entry
         }
 
@@ -77,7 +81,9 @@ class SuwayomiApi(
             cover_url = "$baseUrl/${manga.thumbnailUrl}"
             summary = manga.description.orEmpty()
             tracking_url = "$baseUrl/manga/$mangaId"
-            total_chapters = manga.chapters.totalCount.toLong()
+            // Tracking progress is a chapter number, which need not start at one or be contiguous.
+            total_chapters = ceil(manga.chapters.nodes.maxOfOrNull { it.chapterNumber } ?: 0.0)
+                .toLong().coerceAtLeast(0)
             publishing_status = manga.status.name
             last_chapter_read = manga.latestReadChapter?.chapterNumber ?: 0.0
             status = when (manga.unreadCount) {
@@ -117,8 +123,9 @@ class SuwayomiApi(
                 ),
             )
                 .awaitSuccess()
-                .parseAs<GetMangaUnreadChaptersResult>()
-                .data
+                .parseAs<JsonObject>()
+                .requireGraphQLData("chapters")
+                .let { decodeFromJsonElement<GetMangaUnreadChaptersData>(it) }
                 .entry
                 .nodes
                 .mapNotNull { n -> n.id.takeIf { n.chapterNumber <= track.last_chapter_read + 0.001 } }
@@ -152,13 +159,21 @@ class SuwayomiApi(
                 }
             }
         }
-        client.newCall(
-            POST(
-                apiUrl,
-                body = markPayload.toString().toRequestBody(jsonMime),
-            ),
-        )
-            .awaitSuccess()
+        with(json) {
+            val result = client.newCall(
+                POST(
+                    apiUrl,
+                    body = markPayload.toString().toRequestBody(jsonMime),
+                ),
+            )
+                .awaitSuccess()
+                .parseAs<JsonObject>()
+            if (deleteDownloadsOnServer) {
+                result.requireGraphQLData("updateChapters", "deleteDownloadedChapters")
+            } else {
+                result.requireGraphQLData("updateChapters")
+            }
+        }
 
         val trackQuery = $$"""
         |mutation TrackManga($mangaId: Int!) {
@@ -173,13 +188,17 @@ class SuwayomiApi(
                 put("mangaId", mangaId)
             }
         }
-        client.newCall(
-            POST(
-                apiUrl,
-                body = trackPayload.toString().toRequestBody(jsonMime),
-            ),
-        )
-            .awaitSuccess()
+        with(json) {
+            client.newCall(
+                POST(
+                    apiUrl,
+                    body = trackPayload.toString().toRequestBody(jsonMime),
+                ),
+            )
+                .awaitSuccess()
+                .parseAs<JsonObject>()
+                .requireGraphQLData("trackProgress")
+        }
 
         return getTrackSearch(track.remote_id)
     }
@@ -205,6 +224,9 @@ class SuwayomiApi(
         |    inLibraryAt
         |    chapters {
         |        totalCount
+        |        nodes {
+        |            chapterNumber
+        |        }
         |    }
         |    latestUploadedChapter {
         |        uploadDate

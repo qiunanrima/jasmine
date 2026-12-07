@@ -59,6 +59,8 @@ import eu.kanade.tachiyomi.util.lang.convertEpochMillisZone
 import eu.kanade.tachiyomi.util.system.copyToClipboard
 import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
@@ -773,6 +775,9 @@ data class TrackerSearchScreen(
 
         val supportsPrivateTracking = tracker.supportsPrivateTracking
 
+        private var searchJob: Job? = null
+        private var searchGeneration = 0L
+
         init {
             // Run search on first launch
             if (initialQuery.isNotBlank()) {
@@ -781,7 +786,9 @@ data class TrackerSearchScreen(
         }
 
         fun trackingSearch(query: String) {
-            viewModelScope.launch {
+            val generation = ++searchGeneration
+            searchJob?.cancel()
+            searchJob = viewModelScope.launch {
                 // To show loading state
                 state.update { it.copy(queryResult = null, selected = null) }
 
@@ -790,9 +797,11 @@ data class TrackerSearchScreen(
                         val results = tracker.search(query)
                         Result.success(results)
                     } catch (e: Throwable) {
+                        if (e is CancellationException) throw e
                         Result.failure(e)
                     }
                 }
+                if (generation != searchGeneration) return@launch
                 state.update { oldState ->
                     oldState.copy(
                         queryResult = result,

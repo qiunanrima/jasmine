@@ -40,7 +40,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,11 +65,14 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.AppBarTitle
 import eu.kanade.tachiyomi.source.builtin.base.AlignedComment
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mihon.app.di.appGraph
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
@@ -80,7 +82,6 @@ import mihon.icons.materialsymbols.rounded.Refresh
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.screens.EmptyScreen
-import mihon.app.di.appGraph
 
 /**
  * 漫画评论页面，支持 PicACG、JMComic、E-Hentai 等图源的评论列表、分页加载与交互。
@@ -96,51 +97,39 @@ data class MangaCommentScreen(
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val snackbarHostState = remember { SnackbarHostState() }
+        val commentState = remember { CommentScreenState(scope) }
+
+        val comments = commentState.comments
+        val replyCache = commentState.replyCache
+        val replyPagination = commentState.replyPagination
+        val isLoading by commentState::isLoading
+        val isRefreshing by commentState::isRefreshing
+        val currentPage by commentState::currentPage
+        val totalComments by commentState::totalComments
+        val hasNextPage by commentState::hasNextPage
+        val refreshVersion by commentState::refreshVersion
+        val failedPage by commentState::failedPage
+        val isSubmitting by commentState::isSubmitting
+        var inputText by commentState::inputText
+        var replyTarget by commentState::replyTarget
 
         var manga by remember { mutableStateOf<Manga?>(null) }
         var alignedSource by remember { mutableStateOf<BaseAlignedMangaSource?>(null) }
         var comicId by remember { mutableStateOf<String?>(null) }
 
-        val comments = remember { mutableStateListOf<AlignedComment>() }
-        var isLoading by remember { mutableStateOf(true) }
-        var isRefreshing by remember { mutableStateOf(false) }
-        var currentPage by remember { mutableIntStateOf(1) }
-        var totalPages by remember { mutableIntStateOf(1) }
-        var totalComments by remember { mutableIntStateOf(0) }
-        var hasNextPage by remember { mutableStateOf(false) }
-
-        var inputText by remember { mutableStateOf("") }
-        var isSubmitting by remember { mutableStateOf(false) }
-        var replyTarget by remember { mutableStateOf<AlignedComment?>(null) }
         var showLoginDialog by remember { mutableStateOf(false) }
 
         val listState = rememberLazyListState()
 
-        suspend fun loadComments(page: Int, isRefresh: Boolean = false) {
+        fun loadComments(page: Int, isRefresh: Boolean = false) {
             val src = alignedSource ?: return
             val cId = comicId ?: return
-            if (isRefresh) {
-                isRefreshing = true
-            } else {
-                isLoading = true
-            }
-
-            try {
-                val res = src.fetchComments(cId, page)
-                if (isRefresh || page == 1) {
-                    comments.clear()
-                }
-                comments.addAll(res.comments)
-                currentPage = res.currentPage
-                totalPages = res.totalPages
-                totalComments = res.totalComments
-                hasNextPage = res.hasNextPage
-            } catch (e: Throwable) {
-                snackbarHostState.showSnackbar("加载评论失败: ${e.message ?: "未知错误"}")
-            } finally {
-                isLoading = false
-                isRefreshing = false
-            }
+            commentState.load(
+                page = page,
+                isRefresh = isRefresh,
+                fetch = { src.fetchComments(cId, it) },
+                onError = { snackbarHostState.showSnackbar("加载评论失败: ${it.message ?: "未知错误"}") },
+            )
         }
 
         // 初始化加载漫画与图源
@@ -156,17 +145,19 @@ data class MangaCommentScreen(
         }
 
         // 滑动到底部自动加载更多
-        LaunchedEffect(listState, hasNextPage, isLoading, isRefreshing) {
+        LaunchedEffect(listState) {
             snapshotFlow {
                 val layoutInfo = listState.layoutInfo
                 val totalItems = layoutInfo.totalItemsCount
                 val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                totalItems > 0 && lastVisibleIndex >= totalItems - 3
+                val shouldLoad = totalItems > 0 && lastVisibleIndex >= totalItems - 3 &&
+                    hasNextPage && !isLoading && !isRefreshing && failedPage == null
+                if (shouldLoad) currentPage + 1 to refreshVersion else null
             }
                 .distinctUntilChanged()
-                .filter { it && hasNextPage && !isLoading && !isRefreshing }
-                .collect {
-                    loadComments(page = currentPage + 1)
+                .filter { it != null }
+                .collect { request ->
+                    loadComments(page = request!!.first)
                 }
         }
 
@@ -189,7 +180,7 @@ data class MangaCommentScreen(
                                     title = "刷新",
                                     icon = MaterialSymbols.Rounded.Refresh,
                                     onClick = {
-                                        scope.launch { loadComments(page = 1, isRefresh = true) }
+                                        loadComments(page = 1, isRefresh = true)
                                     },
                                 ),
                             ),
@@ -266,36 +257,40 @@ data class MangaCommentScreen(
                                     IconButton(
                                         onClick = {
                                             if (inputText.isBlank() || isSubmitting) return@IconButton
-                                            scope.launch {
-                                                isSubmitting = true
-                                                val cId = comicId ?: return@launch
-                                                val contentToSend = inputText.trim()
-                                                val postRes = if (replyTarget != null) {
-                                                    src.replyComment(cId, replyTarget!!.id, contentToSend)
-                                                } else {
-                                                    src.postComment(cId, contentToSend)
-                                                }
-                                                if (postRes.isSuccess) {
-                                                    inputText = ""
-                                                    replyTarget = null
-                                                    snackbarHostState.showSnackbar("评论发送成功！")
+                                            val cId = comicId ?: return@IconButton
+                                            commentState.submit(
+                                                post = { content, target ->
+                                                    if (target != null) {
+                                                        src.replyComment(cId, target.id, content)
+                                                    } else {
+                                                        src.postComment(cId, content)
+                                                    }
+                                                },
+                                                onSuccess = {
                                                     loadComments(page = 1, isRefresh = true)
-                                                } else {
-                                                    val err = postRes.exceptionOrNull()?.message ?: "发表失败"
-                                                    snackbarHostState.showSnackbar(err)
-                                                }
-                                                isSubmitting = false
-                                            }
+                                                    snackbarHostState.showSnackbar("评论发送成功！")
+                                                },
+                                                onError = { snackbarHostState.showSnackbar(it.message ?: "发表失败") },
+                                            )
                                         },
                                         enabled = inputText.isNotBlank() && !isSubmitting,
                                     ) {
                                         if (isSubmitting) {
-                                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(22.dp),
+                                                strokeWidth = 2.dp,
+                                            )
                                         } else {
                                             Icon(
                                                 imageVector = MaterialSymbols.Rounded.Check,
                                                 contentDescription = "发送",
-                                                tint = if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                                                tint = if (inputText.isNotBlank()) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface.copy(
+                                                        alpha = 0.38f,
+                                                    )
+                                                },
                                             )
                                         }
                                     }
@@ -328,7 +323,7 @@ data class MangaCommentScreen(
             PullRefresh(
                 refreshing = isRefreshing,
                 enabled = !isLoading,
-                onRefresh = { scope.launch { loadComments(page = 1, isRefresh = true) } },
+                onRefresh = { loadComments(page = 1, isRefresh = true) },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues),
@@ -340,10 +335,18 @@ data class MangaCommentScreen(
                         }
                     }
                     comments.isEmpty() -> {
-                        EmptyScreen(
-                            message = "暂无评论，快来抢首评吧！",
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (failedPage != null) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                TextButton(onClick = { failedPage?.let { loadComments(it) } }) {
+                                    Text("加载评论失败，点击重试")
+                                }
+                            }
+                        } else {
+                            EmptyScreen(
+                                message = "暂无评论，快来抢首评吧！",
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
                     else -> {
                         LazyColumn(
@@ -356,8 +359,16 @@ data class MangaCommentScreen(
                                 items = comments,
                                 key = { index, item -> "${item.id}_${item.floor}_$index" },
                             ) { index, comment ->
+                                val cacheVersion = refreshVersion
                                 CommentCardItem(
                                     comment = comment,
+                                    loadedReplies = replyCache[comment.id] ?: comment.replies,
+                                    repliesPage = replyPagination[comment.id]?.first ?: 1,
+                                    hasNextRepliesPage = replyPagination[comment.id]?.second ?: false,
+                                    refreshVersion = refreshVersion,
+                                    onRepliesChanged = { replies, page, hasNext ->
+                                        commentState.updateReplies(comment.id, cacheVersion, replies, page, hasNext)
+                                    },
                                     alignedSource = alignedSource,
                                     context = context,
                                     floor = if (comment.floor > 0) comment.floor else (comments.size - index),
@@ -368,21 +379,36 @@ data class MangaCommentScreen(
                                     onReplyTarget = { targetReply ->
                                         replyTarget = targetReply
                                     },
-                                    onLike = {
-                                        scope.launch {
-                                            val res = alignedSource?.likeComment(comment.id)
-                                            if (res?.isSuccess == true) {
-                                                snackbarHostState.showSnackbar("点赞成功！")
-                                            } else {
-                                                val msg = res?.exceptionOrNull()?.message ?: "点赞未支持或已点赞"
-                                                snackbarHostState.showSnackbar(msg)
-                                            }
+                                    onLike = { target ->
+                                        val res = alignedSource?.likeComment(target.id)
+                                        if (res?.isSuccess == true) {
+                                            commentState.confirmLike(target.id)
+                                            snackbarHostState.showSnackbar(
+                                                if (target.isLiked) "取消点赞成功！" else "点赞成功！",
+                                            )
+                                            true
+                                        } else {
+                                            res?.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+                                            val msg = res?.exceptionOrNull()?.message ?: "点赞未支持"
+                                            snackbarHostState.showSnackbar(msg)
+                                            false
                                         }
                                     },
                                 )
                             }
 
-                            if (hasNextPage) {
+                            if (failedPage != null) {
+                                item {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TextButton(onClick = { failedPage?.let { loadComments(it) } }) {
+                                            Text("加载评论失败，点击重试")
+                                        }
+                                    }
+                                }
+                            } else if (hasNextPage && isLoading) {
                                 item {
                                     Box(
                                         modifier = Modifier
@@ -406,7 +432,7 @@ data class MangaCommentScreen(
                 onDismissRequest = { showLoginDialog = false },
                 onLoginSuccess = {
                     showLoginDialog = false
-                    scope.launch { loadComments(page = 1, isRefresh = true) }
+                    loadComments(page = 1, isRefresh = true)
                 },
             )
         }
@@ -416,45 +442,55 @@ data class MangaCommentScreen(
 @Composable
 private fun CommentCardItem(
     comment: AlignedComment,
+    loadedReplies: List<AlignedComment>,
+    repliesPage: Int,
+    hasNextRepliesPage: Boolean,
+    refreshVersion: Int,
+    onRepliesChanged: (List<AlignedComment>, Int, Boolean) -> Unit,
     alignedSource: BaseAlignedMangaSource?,
     context: Context,
     floor: Int,
     canReply: Boolean,
     onReply: () -> Unit,
     onReplyTarget: (AlignedComment) -> Unit,
-    onLike: () -> Unit,
+    onLike: suspend (AlignedComment) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
     var expandedReplies by remember { mutableStateOf(false) }
-    val loadedReplies = remember(comment.id) {
-        mutableStateListOf<AlignedComment>().apply {
-            addAll(comment.replies)
-        }
-    }
+    var repliesJob by remember { mutableStateOf<Job?>(null) }
+    var repliesGeneration by remember { mutableIntStateOf(0) }
     var isRepliesLoading by remember { mutableStateOf(false) }
-    var repliesPage by remember { mutableIntStateOf(1) }
-    var hasNextRepliesPage by remember { mutableStateOf(false) }
     var repliesError by remember { mutableStateOf<String?>(null) }
 
     fun loadReplies(page: Int) {
         val src = alignedSource ?: return
-        scope.launch {
+        val generation = ++repliesGeneration
+        repliesJob?.cancel()
+        repliesJob = scope.launch {
             isRepliesLoading = true
             repliesError = null
             try {
                 val pageResult = src.fetchCommentReplies(comment.id, page)
-                if (page == 1) {
-                    loadedReplies.clear()
-                }
-                loadedReplies.addAll(pageResult.comments)
-                repliesPage = page
-                hasNextRepliesPage = pageResult.hasNextPage
+                if (generation != repliesGeneration) return@launch
+                onRepliesChanged(
+                    ((if (page == 1) emptyList() else loadedReplies) + pageResult.comments).distinctBy { it.id },
+                    pageResult.currentPage,
+                    pageResult.hasNextPage,
+                )
             } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 repliesError = e.message ?: "加载回复失败"
             } finally {
-                isRepliesLoading = false
+                if (generation == repliesGeneration) isRepliesLoading = false
             }
         }
+    }
+
+    LaunchedEffect(refreshVersion) {
+        repliesGeneration++
+        repliesJob?.cancel()
+        isRepliesLoading = false
+        if (expandedReplies) loadReplies(1)
     }
 
     Card(
@@ -599,29 +635,7 @@ private fun CommentCardItem(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 点赞按钮
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onLike)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Icon(
-                        imageVector = MaterialSymbols.Rounded.Favorite,
-                        contentDescription = "点赞",
-                        tint = if (comment.isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    if (comment.likesCount > 0) {
-                        Text(
-                            text = "${comment.likesCount}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                CommentLikeButton(comment = comment, onLike = onLike)
 
                 // 子回复展开按钮
                 if (loadedReplies.isNotEmpty() || comment.replyCount > 0) {
@@ -703,6 +717,7 @@ private fun CommentCardItem(
                                 reply = reply,
                                 context = context,
                                 canReply = canReply,
+                                onLike = onLike,
                                 onReply = { onReplyTarget(reply) },
                             )
                         }
@@ -738,6 +753,7 @@ private fun SubReplyItem(
     reply: AlignedComment,
     context: Context,
     canReply: Boolean,
+    onLike: suspend (AlignedComment) -> Boolean,
     onReply: () -> Unit,
 ) {
     Surface(
@@ -800,6 +816,11 @@ private fun SubReplyItem(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Text(
+                            text = "#${reply.floor.coerceAtLeast(0)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                         if (reply.level > 0) {
                             Surface(
                                 shape = RoundedCornerShape(3.dp),
@@ -839,6 +860,58 @@ private fun SubReplyItem(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(start = 34.dp),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                CommentLikeButton(comment = reply, onLike = onLike)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentLikeButton(
+    comment: AlignedComment,
+    onLike: suspend (AlignedComment) -> Boolean,
+) {
+    val scope = rememberCoroutineScope()
+    var isLoading by remember(comment.id) { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = !isLoading) {
+                scope.launch {
+                    isLoading = true
+                    try {
+                        onLike(comment)
+                    } finally {
+                        isLoading = false
+                    }
+                }
+            }
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = MaterialSymbols.Rounded.Favorite,
+            contentDescription = if (comment.isLiked) "取消点赞" else "点赞",
+            tint = if (comment.isLiked) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.size(16.dp),
+        )
+        if (comment.likesCount > 0) {
+            Text(
+                text = "${comment.likesCount}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

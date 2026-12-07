@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "repositories": [
+    {
+      "name": "PicACG-Api-Java",
+      "repository": "qiunanrima/PicACG-Api-Java",
+      "base": "e801877f449cd305e8e413d2f8d58edf263734b9",
+      "paths": [
+        "src",
+        "tests"
+      ],
+      "tree": "58255ecdc35fa0130c9abdc3062891e0d62d4c8d",
+      "patch": "PicACG-Api-Java.patch",
+      "sha256": "f003b72ec594960e4bbdb3e3abef716318089c9c509ddb45c80cb56483054776"
+    },
+    {
+      "name": "JMComic-Api-Java",
+      "repository": "qiunanrima/JMComic-Api-Java",
+      "base": "b38bb75ae1206b3afbf95aff7104aacb67fc57ef",
+      "paths": [
+        "jmcomic-core/build.gradle",
+        "jmcomic-api/src",
+        "jmcomic-core/src",
+        "jmcomic-android-support/src",
+        "tests"
+      ],
+      "tree": "b420a7b3dd481094ef79659c54b0320c26130894",
+      "patch": "JMComic-Api-Java.patch",
+      "sha256": "d68bc46bd97655e97e7c7e6ffb320b5a0338bb951ae5750f096d21ee3bace2b0"
+    },
+    {
+      "name": "CT-Api-Java",
+      "repository": "qiunanrima/CT-Api-Java",
+      "base": "ff21bcb357b6b1fb17cfe80bc0226db567b0d619",
+      "paths": [
+        "src",
+        "tests"
+      ],
+      "tree": "96b76cada1abe8e88e9cbb1371b52f1ce5559b7c",
+      "patch": "CT-Api-Java.patch",
+      "sha256": "f6591a10026754c475c5d077f19022176f7d82ff298507dded9120ee8e8e4083"
+    },
+    {
+      "name": "Ehentai-api-Java",
+      "repository": "qiunanrima/Ehentai-api-Java",
+      "base": "b95348637170d0ff836afacaf6943ecf75e6385a",
+      "paths": [
+        "src",
+        "tests",
+        "index.py",
+        "requirements.txt"
+      ],
+      "tree": "83e0b3d12d577e7f1f953f406f72865911807035",
+      "patch": "Ehentai-api-Java.patch",
+      "sha256": "118c01d9bf3328e5fe2ee42c5fb89c3804ed025265156a7c405ec79b7cfc1a59"
+    }
+  ]
+}

@@ -73,3 +73,17 @@ WHERE chapter_id = :chapterId;
 getReadDuration:
 SELECT coalesce(sum(time_read), 0)
 FROM history;
+
+mergeChapterHistory:
+INSERT INTO history(chapter_id, last_read, time_read)
+SELECT :chapterId, max(last_read), sum(time_read)
+FROM history
+WHERE chapter_id IN :previousChapterIds
+HAVING count(*) > 0
+ON CONFLICT(chapter_id) DO UPDATE
+SET last_read = CASE
+        WHEN history.last_read IS NULL THEN excluded.last_read
+        WHEN excluded.last_read IS NULL THEN history.last_read
+        ELSE max(history.last_read, excluded.last_read)
+    END,
+    time_read = history.time_read + excluded.time_read;

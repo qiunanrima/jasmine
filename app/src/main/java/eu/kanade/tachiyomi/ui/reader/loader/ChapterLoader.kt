@@ -7,6 +7,11 @@ import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import mihon.core.archive.archiveReader
 import mihon.core.archive.epubReader
 import tachiyomi.core.common.i18n.stringResource
@@ -17,6 +22,7 @@ import tachiyomi.domain.source.model.StubSource
 import tachiyomi.i18n.MR
 import tachiyomi.source.local.LocalSource
 import tachiyomi.source.local.io.Format
+import java.util.IdentityHashMap
 
 /**
  * Loader used to retrieve the [PageLoader] for a given chapter.
@@ -30,40 +36,63 @@ class ChapterLoader(
     private val source: Source,
 ) {
 
+    private val chapterLocks = IdentityHashMap<ReaderChapter, Mutex>()
+
     /**
      * Assigns the chapter's page loader and loads the its pages. Returns immediately if the chapter
      * is already loaded.
      */
     suspend fun loadChapter(chapter: ReaderChapter) {
-        if (chapterIsReady(chapter)) {
-            return
-        }
+        val lock = synchronized(chapterLocks) { chapterLocks.getOrPut(chapter) { Mutex() } }
+        lock.withLock {
+            // A preload and an explicit chapter switch can both request this chapter.
+            if (chapterIsReady(chapter)) return
 
-        chapter.state = ReaderChapter.State.Loading
-        withIOContext {
-            logcat { "Loading pages for ${chapter.chapter.name}" }
-            try {
-                val loader = getPageLoader(chapter)
-                chapter.pageLoader = loader
-
-                val pages = loader.getPages()
-                    .onEach { it.chapter = chapter }
-
-                if (pages.isEmpty()) {
-                    throw Exception(context.stringResource(MR.strings.page_list_empty_error))
-                }
-
-                // If the chapter is partially read, set the starting page to the last the user read
-                // otherwise use the requested page.
-                if (!chapter.chapter.read) {
-                    chapter.requestedPage = chapter.chapter.last_page_read
-                }
-
-                chapter.state = ReaderChapter.State.Loaded(pages)
-            } catch (e: Throwable) {
-                chapter.state = ReaderChapter.State.Error(e)
-                throw e
+            withIOContext {
+                loadPages(chapter)
             }
+        }
+    }
+
+    private suspend fun loadPages(chapter: ReaderChapter) {
+        chapter.state = ReaderChapter.State.Loading
+        var ownedLoader: PageLoader? = null
+        try {
+            logcat { "Loading pages for ${chapter.chapter.name}" }
+            val previousLoader = chapter.pageLoader
+            chapter.pageLoader = null
+            previousLoader?.recycle()
+            val loader = getPageLoader(chapter)
+            ownedLoader = loader
+            chapter.pageLoader = loader
+
+            val pages = loader.getPages()
+                .onEach { it.chapter = chapter }
+            currentCoroutineContext().ensureActive()
+            // The chapter may have been unreferenced while getPages was suspended.
+            if (chapter.pageLoader !== loader || loader.isRecycled) {
+                throw CancellationException("Chapter loader was recycled")
+            }
+
+            if (pages.isEmpty()) {
+                throw Exception(context.stringResource(MR.strings.page_list_empty_error))
+            }
+
+            // If the chapter is partially read, set the starting page to the last the user read
+            // otherwise use the requested page.
+            if (!chapter.chapter.read) {
+                chapter.requestedPage = chapter.chapter.last_page_read
+            }
+
+            chapter.state = ReaderChapter.State.Loaded(pages)
+        } catch (e: Throwable) {
+            ownedLoader?.takeUnless { it.isRecycled }?.recycle()
+            if (chapter.pageLoader === ownedLoader) {
+                chapter.pageLoader = null
+                chapter.state =
+                    if (e is CancellationException) ReaderChapter.State.Wait else ReaderChapter.State.Error(e)
+            }
+            throw e
         }
     }
 
@@ -71,7 +100,7 @@ class ChapterLoader(
      * Checks [chapter] to be loaded based on present pages and loader in addition to state.
      */
     private fun chapterIsReady(chapter: ReaderChapter): Boolean {
-        return chapter.state is ReaderChapter.State.Loaded && chapter.pageLoader != null
+        return chapter.state is ReaderChapter.State.Loaded && chapter.pageLoader?.isRecycled == false
     }
 
     /**

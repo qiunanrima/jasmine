@@ -10,6 +10,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -32,6 +33,7 @@ fun OnboardingScreen(
     val slideDistance = rememberSlideDistance()
 
     var currentStep by rememberSaveable { mutableIntStateOf(0) }
+    var completed by rememberSaveable { mutableStateOf(false) }
     val steps = remember {
         listOf(
             ThemeStep(),
@@ -41,9 +43,10 @@ fun OnboardingScreen(
         )
     }
     val isLastStep = currentStep == steps.lastIndex
+    val displayedStep = currentStep
 
     BackHandler(enabled = currentStep != 0) {
-        currentStep--
+        currentStep = (currentStep - 1).coerceAtLeast(0)
     }
 
     InfoScreen(
@@ -59,10 +62,14 @@ fun OnboardingScreen(
         ),
         canAccept = steps[currentStep].isComplete,
         onAcceptClick = {
-            if (isLastStep) {
-                onComplete()
-            } else {
-                currentStep++
+            // A callback from the previous composition must not advance a second step.
+            if (!completed && currentStep == displayedStep && steps[displayedStep].isComplete) {
+                if (isLastStep) {
+                    completed = true
+                    onComplete()
+                } else {
+                    currentStep = displayedStep + 1
+                }
             }
         },
     ) {

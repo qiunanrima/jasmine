@@ -14,8 +14,10 @@ internal fun buildSourceCategories(
 ): List<AlignedSourceCategory> = categoryFilter().values.mapIndexedNotNull { index, name ->
     if (index == 0 || name.isBlank()) return@mapIndexedNotNull null
     val selectedFilter = categoryFilter().apply { state = index }
-    val filters = FilterList(defaultFilters().map {
-        if (it.javaClass == selectedFilter.javaClass) selectedFilter else it
-    })
+    val filters = FilterList(
+        defaultFilters().map {
+            if (it.javaClass == selectedFilter.javaClass) selectedFilter else it
+        },
+    )
     AlignedSourceCategory(name, filters)
 }

@@ -5,8 +5,11 @@ import androidx.core.content.edit
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.track.model.Track
 
 @Inject
 @SingleIn(AppScope::class)
@@ -17,33 +20,67 @@ class DelayedTrackingStore(context: Context) {
      */
     private val preferences = context.getSharedPreferences("tracking_queue", Context.MODE_PRIVATE)
 
-    fun add(trackId: Long, lastChapterRead: Double) {
-        val previousLastChapterRead = preferences.getFloat(trackId.toString(), 0f)
-        if (lastChapterRead > previousLastChapterRead) {
-            logcat(LogPriority.DEBUG) { "Queuing track item: $trackId, last chapter read: $lastChapterRead" }
+    @Synchronized
+    fun add(track: Track, lastChapterRead: Double) {
+        val previous = getItems().find { it.trackId == track.id && it.matches(track) }
+        if (previous == null || lastChapterRead > previous.lastChapterRead) {
+            logcat(LogPriority.DEBUG) { "Queuing track item: ${track.id}, last chapter read: $lastChapterRead" }
+            val item = DelayedTrackingItem(
+                track.id,
+                track.mangaId,
+                track.trackerId,
+                track.remoteId,
+                track.libraryId,
+                track.remoteUrl,
+                lastChapterRead,
+            )
             preferences.edit {
-                putFloat(trackId.toString(), lastChapterRead.toFloat())
+                putString(item.preferenceKey(), Json.encodeToString(item))
             }
         }
     }
 
-    fun remove(trackId: Long) {
+    @Synchronized
+    fun remove(item: DelayedTrackingItem) {
+        if (item !in getItems()) return
         preferences.edit {
-            remove(trackId.toString())
+            remove(item.preferenceKey())
         }
     }
 
+    @Synchronized
+    fun remove(track: Track, lastChapterRead: Double) {
+        getItems().find {
+            it.matches(track) && it.lastChapterRead <= lastChapterRead
+        }?.let(::remove)
+    }
+
+    @Synchronized
     fun getItems(): List<DelayedTrackingItem> {
-        return preferences.all.mapNotNull {
-            DelayedTrackingItem(
-                trackId = it.key.toLong(),
-                lastChapterRead = it.value.toString().toFloat(),
-            )
+        return preferences.all.mapNotNull { (key, value) ->
+            // Legacy float entries have no remote identity and cannot safely be replayed after rebinding.
+            val item = (value as? String)?.let {
+                runCatching { Json.decodeFromString<DelayedTrackingItem>(it) }.getOrNull()
+            }
+            if (item == null) preferences.edit { remove(key) }
+            item
         }
     }
 
+    @Serializable
     data class DelayedTrackingItem(
         val trackId: Long,
-        val lastChapterRead: Float,
-    )
+        val mangaId: Long,
+        val trackerId: Long,
+        val remoteId: Long,
+        val libraryId: Long?,
+        val remoteUrl: String,
+        val lastChapterRead: Double,
+    ) {
+        fun preferenceKey(): String = "$trackId:$mangaId:$trackerId:$remoteId:$libraryId:$remoteUrl"
+
+        fun matches(track: Track): Boolean = trackId == track.id && mangaId == track.mangaId &&
+            trackerId == track.trackerId && remoteId == track.remoteId && libraryId == track.libraryId &&
+            remoteUrl == track.remoteUrl
+    }
 }

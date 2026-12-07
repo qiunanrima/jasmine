@@ -9,11 +9,14 @@ import dev.zacsweers.metro.SingleIn
 import eu.kanade.tachiyomi.source.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -52,6 +56,8 @@ import tachiyomi.domain.storage.service.StorageManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.io.IOException
+import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
@@ -88,6 +94,10 @@ class DownloadCache(
      */
     private var lastRenew = 0L
     private var renewalJob: Job? = null
+    private val renewalLock = Any()
+    private val renewalJobs = mutableSetOf<Job>()
+    private var cacheGeneration = 0L
+    private var cacheValid = false
 
     private val _isInitializing = MutableStateFlow(false)
     val isInitializing = _isInitializing
@@ -102,19 +112,29 @@ class DownloadCache(
 
     init {
         // Attempt to read cache file
+        val initialGeneration = cacheGeneration
         scope.launch {
             rootDownloadsDirMutex.withLock {
                 try {
-                    if (diskCacheFile.exists()) {
-                        val diskCache = diskCacheFile.inputStream().use {
-                            ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
+                    synchronized(renewalLock) {
+                        if (cacheGeneration == initialGeneration && renewalJob == null && diskCacheFile.exists()) {
+                            val diskCache = diskCacheFile.inputStream().use {
+                                ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
+                            }
+                            if (diskCache.dir?.uri == storageManager.getDownloadsDirectory()?.uri) {
+                                rootDownloadsDir = diskCache
+                                cacheValid = true
+                                lastRenew = System.currentTimeMillis()
+                            } else {
+                                diskCacheFile.delete()
+                            }
                         }
-                        rootDownloadsDir = diskCache
-                        lastRenew = System.currentTimeMillis()
                     }
                 } catch (e: Throwable) {
                     logcat(LogPriority.ERROR, e) { "Failed to initialize from disk cache" }
-                    diskCacheFile.delete()
+                    synchronized(renewalLock) {
+                        if (cacheGeneration == initialGeneration) diskCacheFile.delete()
+                    }
                 }
             }
         }
@@ -322,9 +342,12 @@ class DownloadCache(
         notifyChanges()
     }
 
-    fun invalidateCache() {
+    fun invalidateCache() = synchronized(renewalLock) {
+        cacheGeneration++
+        cacheValid = false
         lastRenew = 0L
         renewalJob?.cancel()
+        updateDiskCacheJob?.cancel()
         diskCacheFile.delete()
         renewCache()
     }
@@ -332,103 +355,137 @@ class DownloadCache(
     /**
      * Renews the downloads cache.
      */
-    private fun renewCache() {
+    private fun renewCache(): Unit = synchronized(renewalLock) {
         // Avoid renewing cache if in the process nor too often
         if (lastRenew + renewInterval >= System.currentTimeMillis() || renewalJob?.isActive == true) {
-            return
+            return@synchronized
         }
 
-        renewalJob = scope.launchIO {
-            if (lastRenew == 0L) {
-                _isInitializing.emit(true)
-            }
-
-            // Try to wait until extensions and sources have loaded
-            var sources = emptyList<Source>()
-            withTimeoutOrNull(30.seconds) {
-                sources = getSources()
-            }
-
-            val sourceMap = sources.associate { provider.getSourceDirName(it).lowercase() to it.id }
-
-            rootDownloadsDirMutex.withLock {
-                val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory())
-
-                updatedRootDir.sourceDirs = updatedRootDir.dir?.listFiles().orEmpty()
-                    .filter { it.isDirectory && !it.name.isNullOrBlank() }
-                    .mapNotNull { dir ->
-                        val sourceId = sourceMap[dir.name!!.lowercase()]
-                        sourceId?.let { it to SourceDirectory(dir) }
-                    }
-                    .toMap()
-
-                updatedRootDir.sourceDirs.values.map { sourceDir ->
-                    async {
-                        sourceDir.mangaDirs = sourceDir.dir?.listFiles().orEmpty()
-                            .filter { it.isDirectory && !it.name.isNullOrBlank() }
-                            .associate { it.name!! to MangaDirectory(it) }
-
-                        sourceDir.mangaDirs.values.forEach { mangaDir ->
-                            val chapterDirs = mangaDir.dir?.listFiles().orEmpty()
-                                .mapNotNull {
-                                    when {
-                                        // Ignore incomplete downloads
-                                        it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true -> null
-                                        // Folder of images
-                                        it.isDirectory -> it.name
-                                        // CBZ files
-                                        it.isFile && it.extension == "cbz" -> it.nameWithoutExtension
-                                        // Anything else is irrelevant
-                                        else -> null
-                                    }
-                                }
-                                .toMutableSet()
-
-                            mangaDir.chapterDirs = chapterDirs
-                        }
+        val previousJobs = renewalJobs.toList()
+        val generation = cacheGeneration
+        renewalJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                // Track all predecessors: an intermediate lazy job may be cancelled before its body runs.
+                withContext(NonCancellable) { previousJobs.forEach { it.join() } }
+                coroutineContext.ensureActive()
+                rebuildCache(generation)
+            } catch (exception: Exception) {
+                if (exception is CancellationException) throw exception
+                logcat(LogPriority.ERROR, exception) { "DownloadCache: failed to create cache" }
+            } finally {
+                synchronized(renewalLock) {
+                    if (renewalJob == coroutineContext[Job]) {
+                        _isInitializing.value = false
+                        notifyChanges()
                     }
                 }
-                    .awaitAll()
-
-                rootDownloadsDir = updatedRootDir
-            }
-
-            _isInitializing.emit(false)
-        }.also {
-            it.invokeOnCompletion(onCancelling = true) { exception ->
-                if (exception != null && exception !is CancellationException) {
-                    logcat(LogPriority.ERROR, exception) { "DownloadCache: failed to create cache" }
-                }
-                lastRenew = System.currentTimeMillis()
-                notifyChanges()
             }
         }
+        renewalJob?.let { job ->
+            renewalJobs += job
+            job.invokeOnCompletion { synchronized(renewalLock) { renewalJobs.remove(job) } }
+        }
+        renewalJob?.start()
 
         // Mainly to notify the indexing notifier UI
-        notifyChanges()
+        notifyChanges(persist = false)
+    }
+
+    private suspend fun rebuildCache(generation: Long) = coroutineScope {
+        if (lastRenew == 0L) {
+            _isInitializing.emit(true)
+        }
+
+        // Try to wait until extensions and sources have loaded
+        var sources = emptyList<Source>()
+        withTimeoutOrNull(30.seconds) {
+            sources = getSources()
+        }
+
+        val sourceMap = sources.associate { provider.getSourceDirName(it).lowercase() to it.id }
+
+        rootDownloadsDirMutex.withLock {
+            val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory())
+            if (updatedRootDir.dir == null && rootDownloadsDir.dir != null) {
+                throw IOException("Download directory is temporarily unavailable")
+            }
+
+            // Without a previous root, no configured storage starts empty. Provider failures abort the scan.
+            updatedRootDir.sourceDirs = (updatedRootDir.dir?.listFilesOrThrow() ?: emptyArray())
+                .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                .mapNotNull { dir ->
+                    val sourceId = sourceMap[dir.name!!.lowercase()]
+                    sourceId?.let { it to SourceDirectory(dir) }
+                }
+                .toMap()
+
+            updatedRootDir.sourceDirs.values.map { sourceDir ->
+                async {
+                    sourceDir.mangaDirs = sourceDir.dir.listFilesOrThrow()
+                        .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                        .associate { it.name!! to MangaDirectory(it) }
+
+                    sourceDir.mangaDirs.values.forEach { mangaDir ->
+                        val chapterDirs = mangaDir.dir.listFilesOrThrow()
+                            .mapNotNull {
+                                when {
+                                    // Ignore incomplete downloads
+                                    it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true -> null
+                                    // Folder of images
+                                    it.isDirectory -> it.name
+                                    // CBZ files
+                                    it.isFile && it.extension == "cbz" -> it.nameWithoutExtension
+                                    // Anything else is irrelevant
+                                    else -> null
+                                }
+                            }
+                            .toMutableSet()
+
+                        mangaDir.chapterDirs = chapterDirs
+                    }
+                }
+            }
+                .awaitAll()
+
+            synchronized(renewalLock) {
+                coroutineContext.ensureActive()
+                if (cacheGeneration != generation) return@synchronized
+                rootDownloadsDir = updatedRootDir
+                cacheValid = true
+                lastRenew = System.currentTimeMillis()
+            }
+        }
     }
 
     private suspend fun getSources(): List<Source> {
         return sourceManager.getOnlineSources() + sourceManager.getStubSources()
     }
 
-    private fun notifyChanges() {
+    private fun notifyChanges(persist: Boolean = true) {
         scope.launchNonCancellable {
             _changes.send(Unit)
         }
-        updateDiskCache()
+        if (persist) updateDiskCache()
     }
 
     private var updateDiskCacheJob: Job? = null
-    private fun updateDiskCache() {
+    private fun updateDiskCache(): Unit = synchronized(renewalLock) {
+        if (!cacheValid) return@synchronized
+        val generation = cacheGeneration
         updateDiskCacheJob?.cancel()
         updateDiskCacheJob = scope.launchIO {
-            delay(1.seconds)
-            ensureActive()
-            val bytes = ProtoBuf.encodeToByteArray(rootDownloadsDir)
-            ensureActive()
             try {
-                diskCacheFile.writeBytes(bytes)
+                delay(1.seconds)
+                val bytes = rootDownloadsDirMutex.withLock {
+                    ProtoBuf.encodeToByteArray(rootDownloadsDir)
+                }
+                synchronized(renewalLock) {
+                    ensureActive()
+                    // Invalidation and disk commits share this lock; cancelled writers cannot restore stale data.
+                    if (cacheValid && cacheGeneration == generation) diskCacheFile.writeBytes(bytes)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 logcat(
                     priority = LogPriority.ERROR,
@@ -439,6 +496,9 @@ class DownloadCache(
         }
     }
 }
+
+private fun UniFile?.listFilesOrThrow(): Array<UniFile> =
+    this?.listFiles() ?: throw IOException("Could not list download directory: ${this?.uri}")
 
 /**
  * Class to store the files under the root downloads directory.

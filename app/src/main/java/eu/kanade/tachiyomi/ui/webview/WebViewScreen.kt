@@ -14,8 +14,8 @@ import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.webview.WebViewScreenContent
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.presentation.core.screens.LoadingScreen
 
@@ -58,7 +58,12 @@ class WebViewScreen(
             onClearCookies = viewModel::clearCookies,
             onPageFinished = { webView, pageUrl ->
                 val host = pageUrl.toHttpUrlOrNull()?.host
-                if (ehLogin && !importing && (host == "forums.e-hentai.org" || (!awaitingEx && host == "e-hentai.org") || (awaitingEx && host in listOf("exhentai.org", "e-hentai.org")))) {
+                if (ehLogin && !importing &&
+                    (
+                        host == "forums.e-hentai.org" || (!awaitingEx && host == "e-hentai.org") ||
+                            (awaitingEx && host in listOf("exhentai.org", "e-hentai.org"))
+                        )
+                ) {
                     importing = true
                     scope.launch {
                         delay(750)

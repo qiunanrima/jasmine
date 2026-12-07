@@ -125,16 +125,19 @@ class MangaCoverFetcher(
                 }
 
                 // Read from snapshot
-                return SourceFetchResult(
+                val result = SourceFetchResult(
                     source = snapshot.toImageSource(),
                     mimeType = "image/*",
                     dataSource = DataSource.DISK,
                 )
+                snapshot = null // ImageSource now owns the snapshot.
+                return result
             }
 
             // Fetch from network
             val response = executeNetworkRequest()
             val responseBody = checkNotNull(response.body) { "Null response source" }
+            var responseBodyTransferred = false
             try {
                 // Read from cover cache after library manga cover updated
                 val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
@@ -145,26 +148,28 @@ class MangaCoverFetcher(
                 // Read from disk cache
                 snapshot = writeToDiskCache(response)
                 if (snapshot != null) {
-                    return SourceFetchResult(
+                    val result = SourceFetchResult(
                         source = snapshot.toImageSource(),
                         mimeType = "image/*",
                         dataSource = DataSource.NETWORK,
                     )
+                    snapshot = null // ImageSource now owns the snapshot.
+                    return result
                 }
 
                 // Read from response if cache is unused or unusable
-                return SourceFetchResult(
+                val result = SourceFetchResult(
                     source = ImageSource(source = responseBody.source(), fileSystem = FileSystem.SYSTEM),
                     mimeType = "image/*",
                     dataSource = if (response.cacheResponse != null) DataSource.DISK else DataSource.NETWORK,
                 )
-            } catch (e: Exception) {
-                responseBody.close()
-                throw e
+                responseBodyTransferred = true // ImageSource now owns the response source.
+                return result
+            } finally {
+                if (!responseBodyTransferred) responseBody.close()
             }
-        } catch (e: Exception) {
+        } finally {
             snapshot?.close()
-            throw e
         }
     }
 

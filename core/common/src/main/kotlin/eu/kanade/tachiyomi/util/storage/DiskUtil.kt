@@ -5,6 +5,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
+import android.provider.DocumentsContract
 import androidx.core.content.ContextCompat
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.util.lang.Hash
@@ -77,10 +78,36 @@ object DiskUtil {
      */
     fun getAvailableStorageSpace(f: UniFile): Long {
         return try {
-            val stat = StatFs(f.uri.path)
+            val uri = f.uri
+            val path = when {
+                uri.scheme == "file" -> uri.path
+                uri.authority == "com.android.externalstorage.documents" -> {
+                    val documentId = try {
+                        DocumentsContract.getDocumentId(uri)
+                    } catch (_: IllegalArgumentException) {
+                        DocumentsContract.getTreeDocumentId(uri)
+                    }
+                    externalStorageVolumePath(documentId, Environment.getExternalStorageDirectory().absolutePath)
+                }
+                else -> null
+            } ?: return -1L
+            val stat = StatFs(path)
             stat.availableBlocksLong * stat.blockSizeLong
         } catch (_: Exception) {
             -1L
+        }
+    }
+
+    internal fun externalStorageVolumePath(documentId: String, primaryPath: String): String? {
+        if (':' !in documentId) return null
+        val volume = documentId.substringBefore(':')
+        return when {
+            volume.equals("primary", ignoreCase = true) || volume == "home" -> primaryPath
+            volume.matches(
+                Regex("[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"),
+            ) ->
+                "/storage/$volume"
+            else -> null
         }
     }
 
