@@ -27,6 +27,17 @@ JM 已在真实生产客户端中验证初始化前登录的两种时序，以�
 
 目录选择反馈在 Android 15 模拟器使用旧版 Release APK 尝试复现：新建普通外部存储子目录后，可以选择、授权并返回显示保存路径，未复现拒绝目录的现象。Debug 对照未完成；按用户“不能复现就算了、收工”的要求停止，不为此增加猜测性生产修改。
 
+## 发布后来源反馈（2026-12-08，独立跟踪）
+
+- **JMComic API 模式热门 HTTP 404**：用户明确使用 API 模式；截图证明 nginx HTML 错误页原文直接进入界面，但没有实际 API 域名、线路或请求路径。已修复相邻库的 HTTP 错误展示：保留状态、方法和脱敏最终 host/path，省略响应正文、查询串和凭据。新增 5 项回归修复前全部失败，修复后库 56/56、Source 辅助测试 10/10 通过，真实 Source 热门/最新/搜索受控 404 验证通过。404 的线上原因仍未确认，不能宣称热门列表恢复，也不能由截图推断用户选错线路。
+- **JM 补丁集成**：已更新 `api/patches/JMComic-Api-Java.patch` 和 manifest 的 JM 条目；固定基线 `b38bb75ae1206b3afbf95aff7104aacb67fc57ef` 干净 checkout 重放通过，结果 tree 为 `c730b597937299897fc8607cb82626316eb4318a`，包含本次两份测试。其余三个来源补丁与清单条目未改变；与 FourKHD 一同完成主工程整合验证，尚未发布追修版本。具体记录见仓库外 `jm-http404-result.md`、`jm-http404-overlay-integration.json`。
+- **FourKHD HTTP 429：症状与边界**：用户确认加载失败时实际看到 429；随后似乎恢复只是用户观察，不能认定已修复。缺少该次失败请求的原始响应，429 来自内容 API 还是图片 CDN、是否携带 `Retry-After` 仍未知；本轮没有向公开 API/CDN 发送新请求。精确图片 URL 在已覆盖链路中保持原样，与旧图片 404 和 JM 的 404 分开处理。
+- **FourKHD 已确认问题与修复**：API 收到 429 不再立即追加 REST fallback，fallback 自身的 429 不再被最初错误遮蔽。新增 FourKHD 专属共享冷却，API、图片和客户端设置重建共用状态；接受秒数及 HTTP-date，缺失/无效/非正间隔采用本地 30 秒策略，冷却期间直接拒绝请求，不自动重试。保留实际 429 的 URL、状态跳转链、Content-Type、原始 `Retry-After`，区分真实响应与本地冷却拦截；阻止 429 进入继承的挑战处理。未改共享 Reader/cache/network、地址、线路或 UA。
+- **FourKHD 验证**：两份库离线回归及真实 Source/loader/磁盘页表受控验证通过；合成图片 429 后，4 页预加载和 3 次手动重试均未新增请求，失败图片未写为成功缓存。单个 Reader loader 是串行取队列，不能把后 4 页排队说成 4 路并发；后台下载并发和有限重试仍受同一冷却保护。两份库全部 9 个源码、测试及脚本文件哈希一致，来源专属 diff 检查通过；详见仓库外 `fourkhd-429-followup-20261208.md`。主工程整合验证已通过；无本轮设备验证或发布。
+- **追修主工程验证**：`spotlessCheck testDebugUnitTest :app:assembleDebug --console=plain --continue --max-workers=4` 成功，`BUILD SUCCESSFUL in 5m 10s`。测试报告共 333 项：332 通过、0 失败/错误、1 跳过（仍为缺少 PicACG 外部备份 fixture 的测试）；App 214 项本次重新执行，其他四个有测试的模块由 Gradle 判定 UP-TO-DATE。5 个 Debug APK 均已生成并核对新产物时间、ZIP 中的 Manifest/DEX 和 SHA-256，包名 `com.jasmine.dev`、versionCode 31；未构建或发布本轮正式 Release。日志为 `gradle-fourkhd429-jm404-integrated-retry.log`，完整测试、产物和源码同步汇总为 `gradle-source-followups-summary.json`。首轮因工具 60 秒时限中断，不计为成功；此次延长执行时限后的结果为最终整合结论。
+
+下列整合结果属于此前已发布修复的验证记录，不代表以上发布后追修已完成相同验证。
+
 ## 整合与验证状态
 
 - JDK 17 不满足 Metro 插件最低运行时要求；改用本机 JDK 25 后，Gradle 9.6.1 离线配置成功。

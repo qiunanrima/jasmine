@@ -7,13 +7,15 @@ sealed class FourKhdResult<out T> {
         val message: String? = null,
         val rawBody: String? = null,
         val cause: Throwable? = null,
+        val requestUrl: String? = null,
+        val retryAfter: String? = null,
     ) : FourKhdResult<Nothing>()
 
     val isSuccess: Boolean get() = this is Success
 
     fun getOrThrow(): T = when (this) {
         is Success -> data
-        is Failure -> throw IllegalStateException(message ?: "4KHD request failed", cause)
+        is Failure -> throw (cause as? FourKhdRateLimitException ?: IllegalStateException(message ?: "4KHD request failed", cause))
     }
 
     fun getOrNull(): T? = (this as? Success)?.data

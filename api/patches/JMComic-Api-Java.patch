@@ -1337,7 +1337,7 @@ index f8b1c95271b99e160ad686ddacd6e59cd0a34d0f..ece61b3e357cf4d7b5028f1ba35606bf
                  logger.warn("Request to {} failed with IOException: {}", requestUrl, e.getMessage());
              }
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
-index 047f9e80aa95fda503ce711e4524e5a1e82e693d..bbcbe92d7a1334194021b3d0dd69834902ce002f 100644
+index 047f9e80aa95fda503ce711e4524e5a1e82e693d..687f62771a8177491497565e6f09d1c9249660d3 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
 +++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
 @@ -1,5 +1,8 @@
@@ -1349,14 +1349,14 @@ index 047f9e80aa95fda503ce711e4524e5a1e82e693d..bbcbe92d7a1334194021b3d0dd698349
  import io.github.jukomu.jmcomic.api.exception.JmComicException;
  import io.github.jukomu.jmcomic.api.exception.ResourceNotFoundException;
  import io.github.jukomu.jmcomic.api.exception.ResponseException;
-@@ -50,16 +53,43 @@ public class JmApiResponse extends JmResponse {
+@@ -50,16 +53,44 @@ public class JmApiResponse extends JmResponse {
  
      @Override
      public void requireSuccess() throws ResponseException {
 -        super.requireSuccess();
 +        // Check HTTP first, then preserve the separate API business error code.
 +        if (!rawResponse.isSuccessful()) {
-+            throw new ResponseException("Request failed with HTTP code: " + getHttpCode() + ", " + getErrorMessage(), getHttpCode(), getHttpCode());
++            throw responseFailure();
 +        }
 +        Object code = getJson().get("code");
 +        if (!(code instanceof Number) || ((Number) code).intValue() != 200) {
@@ -1390,6 +1390,7 @@ index 047f9e80aa95fda503ce711e4524e5a1e82e693d..bbcbe92d7a1334194021b3d0dd698349
 +
 +    @Override
 +    public String getErrorMessage() {
++        if (!rawResponse.isSuccessful()) return super.getErrorMessage();
 +        try {
 +            Object message = getJson().get("msg");
 +            if (message == null) message = getJson().get("errorMsg");
@@ -1400,18 +1401,44 @@ index 047f9e80aa95fda503ce711e4524e5a1e82e693d..bbcbe92d7a1334194021b3d0dd698349
      }
  
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
-index 2e23cb3a55e22905e49abe6ee6821d27fa443ad8..bf776eaceebd0cbdb97e7c7e7c8d9d67495be52e 100644
+index 2e23cb3a55e22905e49abe6ee6821d27fa443ad8..52c6fbf56540177c6c84166735e05c1992a2e638 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
 +++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmResponse.java
-@@ -49,7 +49,7 @@ public class JmResponse extends CommonResponse {
+@@ -49,17 +49,30 @@ public class JmResponse extends CommonResponse {
      @Override
      public void requireSuccess() throws ResponseException {
          if (isNotSuccess()) {
 -            throw new ResponseException("Request failed with code: " + getHttpCode() + ", error message: " + getErrorMessage(), getHttpCode());
-+            throw new ResponseException("Request failed with code: " + getHttpCode() + ", error message: " + getErrorMessage(), getHttpCode(), getHttpCode());
++            throw responseFailure();
          }
      }
  
++    protected final ResponseException responseFailure() {
++        return new ResponseException("Request failed (" + safeResponseSummary() + ")", getHttpCode(), getHttpCode());
++    }
++
++    private String safeResponseSummary() {
++        // Use the final response request (after domain selection/redirects), but
++        // never put credentials, query, fragment, headers or error body in the UI.
++        String endpoint = rawResponse.request().url().newBuilder()
++                .username("").password("").query(null).fragment(null).build().toString();
++        return "HTTP " + getHttpCode() + "; " + rawResponse.request().method() + " " + endpoint
++                + "; response body omitted";
++    }
++
+     /**
+-     * 获取错误消息
+-     * 子类应覆盖此方法以提供更具体的错误信息
++     * 获取适合显示的错误摘要，不回退到未经处理的响应正文。
++     * 子类可从成功的 HTTP 响应中提供结构化业务错误。
+      *
+      * @return 错误消息字符串
+      */
+     public String getErrorMessage() {
+-        return getText();
++        return safeResponseSummary();
+     }
+ }
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java
 index f520b127c947222bffd412159cb23fb2e8c0f595..779447e3e5336bf36e1ae921b90f520cecbba841 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/provider/JmDomainManager.java
@@ -1691,10 +1718,10 @@ index 0000000000000000000000000000000000000000..0dca566dcd7aceddb935f055cf10263e
 +}
 diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eca60dc7491579be332bf37c5f842d809b8a2945
+index 0000000000000000000000000000000000000000..2fe64e61c8d047175d4b3c937fd0337878751059
 --- /dev/null
 +++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,80 @@
 +package io.github.jukomu.jmcomic.core;
 +
 +import io.github.jukomu.jmcomic.api.exception.ResourceNotFoundException;
@@ -1770,7 +1797,9 @@ index 0000000000000000000000000000000000000000..eca60dc7491579be332bf37c5f842d80
 +                () -> response(503, "maintenance").requireSuccess());
 +        assertEquals(503, error.getErrorCode());
 +        assertEquals(503, error.getHttpCode());
-+        assertTrue(error.getMessage().contains("maintenance"));
++        assertTrue(error.getMessage().contains("HTTP 503"));
++        assertTrue(error.getMessage().contains("https://example.test/album"));
++        assertFalse(error.getMessage().contains("maintenance"), "raw HTTP error body must not reach the UI");
 +    }
 +}
 diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/BoundNodeRecoveryRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/BoundNodeRecoveryRegressionTest.java
@@ -2139,6 +2168,149 @@ index 0000000000000000000000000000000000000000..1a6cdc4a786b8b3cef0a57106400b377
 +            }
 +        } finally {
 +            executor.shutdownNow();
++        }
++    }
++}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/HttpErrorPrivacyRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/HttpErrorPrivacyRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..57ebe29525c5433e458a3fde62ff6d905c913b01
+--- /dev/null
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/HttpErrorPrivacyRegressionTest.java
+@@ -0,0 +1,137 @@
++package io.github.jukomu.jmcomic.core;
++
++import io.github.jukomu.jmcomic.api.enums.ClientType;
++import io.github.jukomu.jmcomic.api.enums.OrderBy;
++import io.github.jukomu.jmcomic.api.exception.ResponseException;
++import io.github.jukomu.jmcomic.api.model.SearchQuery;
++import io.github.jukomu.jmcomic.core.client.JmComicClient;
++import io.github.jukomu.jmcomic.core.client.impl.JmApiClient;
++import io.github.jukomu.jmcomic.core.config.JmConfiguration;
++import io.github.jukomu.jmcomic.core.constant.JmConstants;
++import io.github.jukomu.jmcomic.core.net.OkHttpBuilder;
++import io.github.jukomu.jmcomic.core.net.model.JmApiResponse;
++import io.github.jukomu.jmcomic.core.net.model.JmResponse;
++import okhttp3.*;
++import okio.BufferedSource;
++import org.junit.jupiter.api.Test;
++
++import java.net.Proxy;
++import java.net.UnknownHostException;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class HttpErrorPrivacyRegressionTest {
++    private static final String HTML = "<html><head><title>404 Not Found</title></head>"
++            + "<body><h1>404 Not Found</h1><hr>nginx<script>token='body-secret';</script>"
++            + "<!-- padding -->".repeat(1000) + "</body></html>";
++
++    private static Request request() {
++        return new Request.Builder()
++                .url("https://user-secret:password-secret@api.fixture.test:8443/categories/filter"
++                        + "?search_query=query-secret&token=url-secret#fragment-secret")
++                .header("Token", "header-secret").header("Cookie", "session=cookie-secret").build();
++    }
++
++    private static Response response(Request request, int code, String body, String type) {
++        return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
++                .code(code).message("reason-secret")
++                .header("Set-Cookie", "session=response-cookie-secret")
++                .body(ResponseBody.create(body, MediaType.get(type))).build();
++    }
++
++    private static void assertSafe(String message) {
++        assertNotNull(message);
++        assertTrue(message.length() < 300, "diagnostic must be bounded independently of response size");
++        assertTrue(message.contains("api.fixture.test"), "retain the actual response host");
++        assertTrue(message.contains("/categories/filter"), "retain the endpoint path");
++        for (String forbidden : List.of("<", ">", "script", "nginx", "padding", "secret", "?", "#", "Cookie", "Token")) {
++            assertFalse(message.contains(forbidden), "diagnostic must omit body, query, credentials and headers");
++        }
++    }
++
++    @Test void genericHttp404OmitsHtmlAndSecretsButKeepsStatusAndEndpoint() {
++        JmResponse result = new JmResponse(response(request(), 404, HTML, "text/html"));
++        ResponseException error = assertThrows(ResponseException.class, result::requireSuccess);
++        assertEquals(404, error.getHttpCode());
++        assertEquals(404, error.getErrorCode());
++        assertTrue(error.getMessage().contains("404"));
++        assertTrue(error.getMessage().contains("GET"));
++        assertTrue(error.getMessage().contains(":8443/"));
++        assertSafe(error.getMessage());
++        assertSafe(result.getErrorMessage());
++        assertNull(error.getCause(), "raw body must not survive in a nested UI exception");
++    }
++
++    @Test void apiHttp404UsesTheSameSafeDiagnosticForHtmlAndJson() {
++        for (String body : List.of(HTML, "{\"code\":401,\"msg\":\"body-secret\"}")) {
++            JmApiResponse result = new JmApiResponse(response(request(), 404, body, "text/html"), "123");
++            ResponseException error = assertThrows(ResponseException.class, result::requireSuccess);
++            assertEquals(404, error.getHttpCode());
++            assertEquals(404, error.getErrorCode());
++            assertSafe(error.getMessage());
++            assertSafe(result.getErrorMessage());
++        }
++    }
++
++    @Test void missingBusinessMessageDoesNotFallBackToTheWholeJsonBody() {
++        JmApiResponse result = new JmApiResponse(response(request(), 200,
++                "{\"code\":401,\"token\":\"body-secret\",\"data\":\"cookie-secret\"}", "application/json"), "123");
++        ResponseException error = assertThrows(ResponseException.class, result::requireSuccess);
++        assertEquals(401, error.getErrorCode());
++        assertEquals(200, error.getHttpCode());
++        assertSafe(error.getMessage());
++    }
++
++    @Test void httpFailureDoesNotNeedToReadOrParseTheResponseBody() {
++        for (boolean api : List.of(false, true)) {
++            ResponseBody unreadable = new ResponseBody() {
++                @Override public MediaType contentType() { return MediaType.get("text/html"); }
++                @Override public long contentLength() { return -1; }
++                @Override public BufferedSource source() { throw new AssertionError("HTTP error body must not be read"); }
++            };
++            Response raw = response(request(), 404, "", "text/html").newBuilder().body(unreadable).build();
++            JmResponse result = api ? new JmApiResponse(raw, "123") : new JmResponse(raw);
++            ResponseException error = assertThrows(ResponseException.class, result::requireSuccess);
++            assertEquals(404, error.getHttpCode());
++            assertSafe(result.getErrorMessage());
++        }
++    }
++
++    @Test void popularApi404ReachesFacadeWithoutRetryModeSwitchOrLostStatus() {
++        JmConfiguration config = JmConfiguration.builder().clientType(ClientType.API)
++                .apiDomains(List.of("api.fixture.test")).htmlDomains(List.of("html.fixture.test"))
++                .retryTimes(2).closeTimeoutMs(100).build();
++        var context = OkHttpBuilder.build(config);
++        context.getDomainManager().setInitialized(true);
++        AtomicInteger requests = new AtomicInteger();
++        AtomicInteger dnsCalls = new AtomicInteger();
++        OkHttpClient http = context.getClient().newBuilder().proxy(Proxy.NO_PROXY)
++                .dns(host -> { dnsCalls.incrementAndGet(); throw new UnknownHostException("offline only"); })
++                .addInterceptor(chain -> {
++                    Request request = chain.request();
++                    requests.incrementAndGet();
++                    assertEquals("GET", request.method());
++                    assertEquals("api.fixture.test", request.url().host());
++                    assertEquals("/categories/filter", request.url().encodedPath());
++                    assertEquals("1", request.url().queryParameter("page"));
++                    assertEquals(OrderBy.MOST_LIKED.getValue(), request.url().queryParameter("o"));
++                    assertNotNull(request.header(JmConstants.APP_HEADER_TOKEN));
++                    // Terminal synthetic response after the real production
++                    // domain/retry interceptor; no DNS or network transport.
++                    return response(request, 404, HTML, "text/html");
++                }).build();
++        try (JmApiClient raw = new JmApiClient(config, http, context.getCookieManager(), context.getDomainManager())) {
++            var result = JmComicClient.wrap(raw).getCategories(SearchQuery.builder()
++                    .orderBy(OrderBy.MOST_LIKED).page(1).build());
++            assertTrue(result.isFailure());
++            ResponseException error = assertThrows(ResponseException.class, result::getOrThrow);
++            assertEquals(404, error.getHttpCode());
++            assertSafe(error.getMessage());
++            assertEquals(List.of("api.fixture.test"), context.getDomainManager().getDomains());
++            assertEquals(1, requests.get(), "404 must not trigger retries, another node or HTML fallback");
++            assertEquals(0, dnsCalls.get());
 +        }
 +    }
 +}

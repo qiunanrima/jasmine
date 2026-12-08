@@ -12,6 +12,7 @@ import org.jsoup.Jsoup
 class FourKhdClient(
     config: FourKhdConfig = FourKhdConfig(),
     baseClient: OkHttpClient? = null,
+    private val rateLimitInterceptor: FourKhdRateLimitInterceptor = FourKhdRateLimitInterceptor(),
 ) {
     private val baseHttpClient = baseClient
 
@@ -149,8 +150,9 @@ class FourKhdClient(
 
     private fun execute(snapshot: ClientState, url: HttpUrl, fallbackUrl: HttpUrl? = null): FourKhdResult<RawResponse> {
         val first = executeOnce(snapshot, url)
-        if (fallbackUrl != null && first is FourKhdResult.Failure) {
+        if (fallbackUrl != null && first is FourKhdResult.Failure && first.httpCode != 429 && !Thread.currentThread().isInterrupted) {
             val fallback = executeOnce(snapshot, fallbackUrl)
+            if (fallback is FourKhdResult.Failure && fallback.httpCode == 429) return fallback
             if (fallback is FourKhdResult.Success) return fallback
         }
         return first
@@ -172,12 +174,20 @@ class FourKhdClient(
             }
         }
     } catch (error: Throwable) {
-        FourKhdResult.Failure(null, error.message, cause = error)
+        if (error is FourKhdRateLimitException) {
+            FourKhdResult.Failure(429, error.message, cause = error, requestUrl = error.requestUrl, retryAfter = error.retryAfter)
+        } else {
+            FourKhdResult.Failure(null, error.message, cause = error)
+        }
     }
 
     private fun isJson(body: String): Boolean = runCatching { JsonParser.parseString(body) }.isSuccess
 
     private fun buildClient(cfg: FourKhdConfig, base: OkHttpClient?): OkHttpClient = (base?.newBuilder() ?: OkHttpClient.Builder())
+        .apply {
+            if (rateLimitInterceptor !in interceptors()) interceptors().add(0, rateLimitInterceptor)
+            if (rateLimitInterceptor.responseInterceptor !in interceptors()) addInterceptor(rateLimitInterceptor.responseInterceptor)
+        }
         .connectTimeout(cfg.connectTimeout)
         .readTimeout(cfg.readTimeout)
         .writeTimeout(cfg.writeTimeout)

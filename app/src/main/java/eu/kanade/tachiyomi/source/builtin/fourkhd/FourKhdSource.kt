@@ -7,6 +7,7 @@ import com.fourkhd.FourKhdClient
 import com.fourkhd.FourKhdConfig
 import com.fourkhd.FourKhdConstants
 import com.fourkhd.FourKhdPost
+import com.fourkhd.FourKhdRateLimitInterceptor
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -19,6 +20,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -44,6 +46,9 @@ class FourKhdSource(
     @Volatile
     private var clientInstance: FourKhdClient? = null
 
+    // Preserve the cooldown across client/settings rebuilds and share it with image requests.
+    private val rateLimitInterceptor = FourKhdRateLimitInterceptor()
+
     private fun getClient(): FourKhdClient {
         clientInstance?.let { return it }
         synchronized(this) {
@@ -51,6 +56,7 @@ class FourKhdSource(
             val client = FourKhdClient(
                 FourKhdConfig(baseUrl = baseUrl),
                 network.client,
+                rateLimitInterceptor,
             )
             clientInstance = client
             return client
@@ -61,11 +67,11 @@ class FourKhdSource(
         get() = getClient().rawHttpClient
 
     override suspend fun fetchPopularComics(page: Int): AlignedPageResult = withContext(Dispatchers.IO) {
-        parsePage(getClient().getPosts(page = page, orderBy = "modified").getOrThrow())
+        parsePage(runInterruptible { getClient().getPosts(page = page, orderBy = "modified").getOrThrow() })
     }
 
     override suspend fun fetchLatestComics(page: Int): AlignedPageResult = withContext(Dispatchers.IO) {
-        parsePage(getClient().getPosts(page = page, orderBy = "date").getOrThrow())
+        parsePage(runInterruptible { getClient().getPosts(page = page, orderBy = "date").getOrThrow() })
     }
 
     override suspend fun fetchSearchComics(
@@ -74,24 +80,24 @@ class FourKhdSource(
         filters: FilterList,
     ): AlignedPageResult = withContext(Dispatchers.IO) {
         parsePage(
-            getClient().getPosts(
-                page = page,
-                orderBy = "date",
-                search = query.takeIf {
-                    it.isNotBlank()
-                },
-            ).getOrThrow(),
+            runInterruptible {
+                getClient().getPosts(
+                    page = page,
+                    orderBy = "date",
+                    search = query.takeIf { it.isNotBlank() },
+                ).getOrThrow()
+            },
         )
     }
 
     override suspend fun fetchMangaDetails(comicId: String): SManga = withContext(Dispatchers.IO) {
-        val post = getClient().getPostBySlug(comicId).getOrThrow()
+        val post = runInterruptible { getClient().getPostBySlug(comicId).getOrThrow() }
             ?: throw IllegalStateException("4KHD post not found: $comicId")
         post.toManga()
     }
 
     override suspend fun fetchChapterList(comicId: String): List<SChapter> = withContext(Dispatchers.IO) {
-        val post = getClient().getPostBySlug(comicId).getOrThrow()
+        val post = runInterruptible { getClient().getPostBySlug(comicId).getOrThrow() }
             ?: throw IllegalStateException("4KHD post not found: $comicId")
         listOf(
             SChapter.create().apply {
@@ -123,7 +129,7 @@ class FourKhdSource(
 
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> = withContext(Dispatchers.IO) {
         val slug = extractComicId(chapter.url)
-        getClient().getPostImages(slug).getOrThrow().mapIndexed { index, imageUrl ->
+        runInterruptible { getClient().getPostImages(slug).getOrThrow() }.mapIndexed { index, imageUrl ->
             Page(index, url = imageUrl, imageUrl = imageUrl)
         }
     }

@@ -48,6 +48,24 @@ object OfflineRegressionTest {
         check(client.getPostImages("test").getOrThrow() == listOf(original, second))
         check(client.getPosts().getOrThrow().items.single().thumbnailUrl == original)
 
+        // User-reported address: the nested pic.4khd.com is part of the wp.com path.
+        val reported = "https://i0.wp.com/pic.4khd.com/-_6X35aTS-lQ/axUsTiHMwLl/AAAAAAAFItw/07Z9o4EhbxkGo_2EYfPowEfk66fGi0Z7ACNcBGAsYHQ/w1300-rw/ko-onikata-4khd.com-001.webp?w=1300"
+        val parsedReported = reported.toHttpUrl()
+        check(parsedReported.host == "i0.wp.com")
+        check(parsedReported.encodedPath.startsWith("/pic.4khd.com/-_6X35aTS-lQ/"))
+        check(parsedReported.encodedQuery == "w=1300" && parsedReported.toString() == reported)
+        for (markup in listOf(
+            "<img src='$reported'>",
+            "<img data-src='$reported' src='placeholder.gif'>",
+            "<img data-lazy-src='$reported' src='placeholder.gif'>",
+            "<a href='$reported'>image</a>",
+        )) {
+            body = """[{"id":1,"slug":"test","link":"https://mirror.test/blog/test.html","jetpack_featured_media_url":"$reported","content":{"rendered":"$markup"}}]"""
+            check(client.getPostImages("test").getOrThrow() == listOf(reported))
+            check(client.getPosts().getOrThrow().items.single().thumbnailUrl == reported)
+        }
+        println("4KHD exact reported URL preserved through HttpUrl, image attributes, links and thumbnail parsing")
+
         for (featured in listOf("null", "\"\"", "\"  \"")) {
             body = """[{"id":1,"jetpack_featured_media_url":$featured,"_embedded":{"wp:featuredmedia":[{"source_url":"$original"}]}}]"""
             check(client.getPosts().getOrThrow().items.single().thumbnailUrl == original)
@@ -69,6 +87,7 @@ object OfflineRegressionTest {
         check(runCatching { client.config = previousConfig.copy(connectTimeout = Duration.ofSeconds(-1)) }.isFailure)
         check(client.config == previousConfig && client.rawHttpClient === previousHttp)
         checkAtomicRequestSnapshot()
+        RateLimitRegressionTest.run()
 
         body = """{"code":"blocked","message":"synthetic error"}"""
         val error = client.getPosts()
