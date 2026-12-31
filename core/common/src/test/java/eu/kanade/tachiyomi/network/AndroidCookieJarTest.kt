@@ -21,13 +21,16 @@ class AndroidCookieJarTest {
     }
 
     @Test
-    fun `constructing network cookie jar does not initialize WebView`() {
+    fun `the WebView provider is checked once on first cookie access`() {
         var calls = 0
-        AndroidCookieJar {
+        val jar = AndroidCookieJar {
             calls++
             error("No WebView provider")
         }
+
         assertEquals(0, calls)
+        repeat(2) { assertTrue(jar.loadForRequest(url).isEmpty()) }
+        assertEquals(1, calls)
     }
 
     @Test
