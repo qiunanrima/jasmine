@@ -208,7 +208,7 @@ class CosplayteleSource(
             key = PREF_KEY_BASE_URL
             title = "API / 网站基础域名"
             setDefaultValue(CTConstants.DEFAULT_BASE_URL)
-            summary = "%s"
+            showServerAddress()
             dialogTitle = "输入 CosplayTele 基础域名"
             setOnPreferenceChangeListener { _, newValue ->
                 val newUrl = newValue.toString().trim()

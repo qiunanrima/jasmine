@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.source.builtin.base
 
+import androidx.preference.EditTextPreference
+import androidx.preference.Preference
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -13,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.domain.source.model.legacyLangOf
 
 /**
@@ -35,6 +38,10 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
     @Deprecated("Use language", ReplaceWith("language"))
     final override val lang: String get() = legacyLangOf(language)
     override val supportsLatest: Boolean = true
+
+    protected fun EditTextPreference.showServerAddress() {
+        summaryProvider = Preference.SummaryProvider<EditTextPreference> { serverOrigin(baseUrl) }
+    }
 
     open val supportsCategories: Boolean = false
 
@@ -243,6 +250,8 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
         return cleanUrl.substringAfterLast('/')
     }
 }
+
+internal fun serverOrigin(address: String): String? = address.toHttpUrlOrNull()?.redact()?.removeSuffix("/...")
 
 /**
  * 分页漫画返回结果封装。

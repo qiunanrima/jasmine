@@ -680,7 +680,7 @@ class PicacgSource(
             key = PREF_KEY_BASE_URL
             title = "API 服务器地址"
             setDefaultValue(PicaConfig.DEFAULT_BASE_URL)
-            summary = "%s"
+            showServerAddress()
             dialogTitle = "输入 API 根地址"
             setOnPreferenceChangeListener { _, newValue ->
                 runCatching {

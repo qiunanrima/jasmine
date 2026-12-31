@@ -158,7 +158,7 @@ class FourKhdSource(
             title = "站点 / API 基础地址"
             dialogTitle = "输入 4KHD 站点地址"
             setDefaultValue(FourKhdConstants.DEFAULT_BASE_URL)
-            summary = "%s"
+            showServerAddress()
             setOnPreferenceChangeListener { _, newValue ->
                 val value = newValue.toString().trim().trimEnd('/')
                 if (value.isBlank()) return@setOnPreferenceChangeListener false

@@ -480,7 +480,7 @@ class EhentaiSource(
             key = PREF_KEY_BASE_URL
             title = "站点 / API 服务端地址"
             setDefaultValue(EhConstants.DEFAULT_BASE_URL)
-            summary = "%s"
+            showServerAddress()
             dialogTitle = "输入 E-Hentai 官方站或自建 API 服务端地址"
             setOnPreferenceChangeListener { _, _ ->
                 cachedEhClient = null
