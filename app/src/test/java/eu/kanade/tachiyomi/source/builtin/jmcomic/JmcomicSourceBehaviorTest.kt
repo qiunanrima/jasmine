@@ -1,11 +1,22 @@
 package eu.kanade.tachiyomi.source.builtin.jmcomic
 
+import io.github.jukomu.jmcomic.api.enums.ClientType
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class JmcomicSourceBehaviorTest {
+    @Test
+    fun `old defaults use API discovery and explicit mirrors stay in their mode`() {
+        assertEquals(JmNode(ClientType.API, null), jmNode(null, null))
+        assertEquals(JmNode(ClientType.API, null), jmNode("HTML", "https://www.cdnaspa.vip/"))
+        assertEquals(JmNode(ClientType.API, null), jmNode("API", "www.cdnaspa.vip"))
+        assertEquals(JmNode(ClientType.HTML, null), jmNode("WEB", ""))
+        assertEquals(JmNode(ClientType.HTML, "mirror.test"), jmNode("HTML", " https://mirror.test/ "))
+        assertEquals(JmNode(ClientType.API, "api.test"), jmNode("API", "api.test"))
+    }
+
     @Test
     fun `public manga base URL always includes a protocol`() {
         assertEquals("https://www.cdnaspa.vip", jmPublicBaseUrl("www.cdnaspa.vip"))

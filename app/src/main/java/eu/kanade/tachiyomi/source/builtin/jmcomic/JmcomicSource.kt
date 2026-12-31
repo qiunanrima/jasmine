@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -44,9 +45,11 @@ class JmcomicSource(
 ) : BaseAlignedMangaSource() {
 
     override val name: String = "JMComic"
-    override val baseUrl: String get() = jmPublicBaseUrl(
-        getSourcePreferences().getString(PREF_KEY_BASE_URL, DEFAULT_DOMAIN).orEmpty().ifBlank { DEFAULT_DOMAIN },
-    )
+    override val baseUrl: String
+        get() = with(getSourcePreferences()) {
+            val node = jmNode(getString(PREF_KEY_CLIENT_TYPE, null), getString(PREF_KEY_BASE_URL, null))
+            if (node.type == ClientType.HTML && node.host != null) "https://${node.host}" else "https://18comic.vip"
+        }
 
     private val imageProcessor by lazy { AndroidImageProcessor() }
 
@@ -74,23 +77,16 @@ class JmcomicSource(
         synchronized(this) {
             cachedJmClient?.let { return it }
             val prefs = getSourcePreferences()
-            val clientTypeStr = prefs.getString(PREF_KEY_CLIENT_TYPE, "HTML") ?: "HTML"
-            val clientType = if (clientTypeStr == "API") ClientType.API else ClientType.HTML
-
+            val node = jmNode(prefs.getString(PREF_KEY_CLIENT_TYPE, null), prefs.getString(PREF_KEY_BASE_URL, null))
             val builder = JmConfiguration.builder()
-                .clientType(clientType)
+                .clientType(node.type)
                 .retryTimes(2)
+                .initRetryTimes(1)
                 .domainProbeTimeoutMs(2500)
 
-            val customDomain = prefs.getString(PREF_KEY_BASE_URL, null)
-            val domains = if (!customDomain.isNullOrBlank()) {
-                val clean = customDomain.removePrefix("https://").removePrefix("http://").trim('/')
-                listOf(clean)
-            } else {
-                listOf("www.cdnaspa.vip", "www.cdnplaystation6.org", "www.cdnaspa.club")
+            node.host?.let { host ->
+                if (node.type == ClientType.API) builder.apiDomains(listOf(host)) else builder.htmlDomains(listOf(host))
             }
-            builder.apiDomains(domains)
-            builder.htmlDomains(domains)
 
             val proxyHost = prefs.getString(PREF_KEY_PROXY_HOST, null)
             val proxyPort = prefs.getString(PREF_KEY_PROXY_PORT, null)?.toIntOrNull() ?: 0
@@ -104,7 +100,7 @@ class JmcomicSource(
                 client
             } catch (e: Throwable) {
                 throw IllegalStateException(
-                    "JMComic 初始化失败（节点探测超时）。请在【图源设置】中配置本地代理（如 127.0.0.1:7890）或切换为【网页端(HTML)】模式。",
+                    "JMComic 初始化失败，请检查图源设置中的节点和代理。",
                     e,
                 )
             }
@@ -456,12 +452,22 @@ class JmcomicSource(
     )
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        val prefs = getSourcePreferences()
+        val oldMode = prefs.getString(PREF_KEY_CLIENT_TYPE, null)
+        val oldHost = prefs.getString(PREF_KEY_BASE_URL, null)
+        val node = jmNode(oldMode, oldHost)
+        if (oldMode == "HTML" || (node.host == null && !oldHost.isNullOrBlank())) {
+            prefs.edit()
+                .putString(PREF_KEY_CLIENT_TYPE, if (node.type == ClientType.HTML) "WEB" else "API")
+                .putString(PREF_KEY_BASE_URL, node.host.orEmpty())
+                .apply()
+        }
         val clientTypePref = ListPreference(screen.context).apply {
             key = PREF_KEY_CLIENT_TYPE
             title = "客户端模式"
-            entries = arrayOf("网页模式 (HTML 推荐，直接使用配置节点)", "App 模式 (API 速度更快)")
-            entryValues = arrayOf("HTML", "API")
-            setDefaultValue("HTML")
+            entries = arrayOf("App 模式 (API，推荐)", "网页模式 (HTML)")
+            entryValues = arrayOf("API", "WEB")
+            setDefaultValue("API")
             summary = "%s"
             setOnPreferenceChangeListener { _, _ ->
                 invalidateClient()
@@ -491,10 +497,15 @@ class JmcomicSource(
         val domainPref = EditTextPreference(screen.context).apply {
             key = PREF_KEY_BASE_URL
             title = "主机节点"
-            setDefaultValue(DEFAULT_DOMAIN)
-            summary = "%s"
-            dialogTitle = "输入节点域名（如 www.cdnaspa.vip）"
-            setOnPreferenceChangeListener { _, _ ->
+            setDefaultValue("")
+            summaryProvider = androidx.preference.Preference.SummaryProvider<EditTextPreference> {
+                it.text?.takeIf(String::isNotBlank) ?: "自动获取当前模式的节点"
+            }
+            dialogTitle = "输入当前模式的节点域名，留空自动选择"
+            setOnPreferenceChangeListener { _, value ->
+                if (value.toString().isNotBlank() && jmNodeHost(value.toString()) == null) {
+                    return@setOnPreferenceChangeListener false
+                }
                 invalidateClient()
                 true
             }
@@ -611,7 +622,6 @@ class JmcomicSource(
         private const val PREF_KEY_BASE_URL = "pref_jmcomic_base_url"
         private const val PREF_KEY_PROXY_HOST = "pref_jmcomic_proxy_host"
         private const val PREF_KEY_PROXY_PORT = "pref_jmcomic_proxy_port"
-        private const val DEFAULT_DOMAIN = "www.cdnaspa.vip"
 
         private val ORDER_LABELS = arrayOf("最新发布", "最多点击", "最多图片", "最多爱心")
         private val ORDER_VALUES = arrayOf(OrderBy.LATEST, OrderBy.MOST_VIEWED, OrderBy.MOST_IMAGES, OrderBy.MOST_LIKED)
@@ -641,6 +651,23 @@ internal fun jmIsGif(filename: String, contentType: String?, bytes: ByteArray? =
                         bytes.copyOfRange(0, 6).contentEquals("GIF89a".toByteArray())
                     )
             )
+
+internal data class JmNode(val type: ClientType, val host: String?)
+
+private fun jmNodeHost(value: String): String? {
+    val url = jmPublicBaseUrl(value).toHttpUrlOrNull() ?: return null
+    return url.host.takeIf {
+        url.encodedPath == "/" && url.username.isEmpty() && url.password.isEmpty() && url.query == null &&
+            url.fragment == null && url.port == if (url.isHttps) 443 else 80
+    }
+}
+
+internal fun jmNode(mode: String?, value: String?): JmNode {
+    // Opening the old settings screen persisted HTML and an API-only domain, even without user input.
+    val host = value?.takeIf(String::isNotBlank)?.let(::jmNodeHost)?.takeUnless { it == "www.cdnaspa.vip" }
+    val html = mode == "WEB" || (mode != "API" && host != null)
+    return JmNode(if (html) ClientType.HTML else ClientType.API, host)
+}
 
 internal fun jmPublicBaseUrl(domain: String): String {
     val trimmed = domain.trim().trimEnd('/')
