@@ -90,23 +90,19 @@ class FourKhdSource(
         )
     }
 
-    override suspend fun fetchMangaDetails(comicId: String): SManga = withContext(Dispatchers.IO) {
-        val post = runInterruptible { getClient().getPostBySlug(comicId).getOrThrow() }
-            ?: throw IllegalStateException("4KHD post not found: $comicId")
-        post.toManga()
+    private suspend fun postBySlug(slug: String): FourKhdPost = runInterruptible(Dispatchers.IO) {
+        getClient().getPostBySlug(slug).getOrThrow() ?: error("4KHD post not found: $slug")
     }
 
-    override suspend fun fetchChapterList(comicId: String): List<SChapter> = withContext(Dispatchers.IO) {
-        val post = runInterruptible { getClient().getPostBySlug(comicId).getOrThrow() }
-            ?: throw IllegalStateException("4KHD post not found: $comicId")
-        listOf(
-            SChapter.create().apply {
-                url = rememberPermalink(post)
-                name = "Gallery"
-                chapter_number = 1f
-                date_upload = parseDate(post.date)
-            },
-        )
+    override suspend fun fetchMangaDetails(comicId: String): SManga = postBySlug(comicId).toManga()
+
+    override suspend fun fetchChapterList(comicId: String): List<SChapter> = listOf(postBySlug(comicId).toChapter())
+
+    private fun FourKhdPost.toChapter(): SChapter = SChapter.create().apply {
+        url = rememberPermalink(this@toChapter)
+        name = "Gallery"
+        chapter_number = 1f
+        date_upload = parseDate(date)
     }
 
     override suspend fun getMangaUpdate(
@@ -114,17 +110,28 @@ class FourKhdSource(
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val update = super.getMangaUpdate(manga, chapters, fetchDetails, fetchChapters)
-        // This source has one gallery chapter. Keep its existing DB/download identity on refresh.
-        if (fetchChapters && chapters.size == 1 && update.chapters.size == 1) {
-            val existing = chapters.single()
-            val refreshed = update.chapters.single()
-            if (canonicalMangaUrl(existing.url) == canonicalMangaUrl(refreshed.url)) {
-                refreshed.url = existing.url
+    ): SMangaUpdate = withContext(Dispatchers.IO) {
+        if (!fetchDetails && !fetchChapters) return@withContext SMangaUpdate(manga, chapters)
+        // Details and the single gallery chapter come from the very same WordPress response.
+        val post = postBySlug(extractComicId(manga.url))
+        val details = if (fetchDetails) {
+            post.toManga().apply {
+                url = manga.url
+                initialized = true
             }
+        } else {
+            manga
         }
-        return update
+        val updated = if (fetchChapters) {
+            val chapter = post.toChapter()
+            chapters.singleOrNull()?.let { existing ->
+                if (canonicalMangaUrl(existing.url) == canonicalMangaUrl(chapter.url)) chapter.url = existing.url
+            }
+            listOf(chapter)
+        } else {
+            chapters
+        }
+        SMangaUpdate(details, updated)
     }
 
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> = withContext(Dispatchers.IO) {

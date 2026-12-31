@@ -2,6 +2,7 @@ package com.fourkhd
 
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
+import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -15,7 +16,24 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
-/** A FourKHD-only cooldown shared by its API, covers and reader/download image requests. */
+// Jetpack wraps the site's image URL. Keep the published URL as the cache key, including for
+// old library covers, but request the original file from the known image host. Never translate
+// arbitrary proxy targets, signed URLs, or credentials to a different origin.
+internal fun fourKhdImageRequest(request: Request): Request {
+    val url = request.url
+    if (request.method != "GET" || !url.isHttps || url.port != 443 ||
+        url.host !in setOf("i0.wp.com", "i1.wp.com", "i2.wp.com") ||
+        !url.encodedPath.startsWith("/pic.4khd.com/") ||
+        url.username.isNotEmpty() || url.password.isNotEmpty() ||
+        request.header("Authorization") != null || request.header("Cookie") != null ||
+        (url.encodedQuery != null && !Regex("w=[0-9]+").matches(url.encodedQuery.orEmpty()))
+    ) return request
+    val original = url.newBuilder().host("pic.4khd.com").removePathSegment(0).query(null).build()
+    return request.newBuilder().url(original).removeHeader("Host")
+        .header("Referer", "https://www.4khd.com/").build()
+}
+
+/** Clients share cooldowns per host. An image host must not take the catalogue offline. */
 class FourKhdRateLimitInterceptor internal constructor(
     private val elapsedMillis: () -> Long,
     private val wallClockMillis: () -> Long,
@@ -32,7 +50,7 @@ class FourKhdRateLimitInterceptor internal constructor(
     )
 
     private val requestLock = ReentrantLock(true)
-    private var cooldown: Cooldown? = null
+    private val cooldowns = mutableMapOf<String, Cooldown>()
 
     // Installed after inherited application interceptors: reject 429 before a challenge/replay
     // handler can act on it. The outer interceptor still guards cached/synthetic responses.
@@ -52,7 +70,8 @@ class FourKhdRateLimitInterceptor internal constructor(
         }
         try {
             if (chain.call().isCanceled()) throw InterruptedIOException("Canceled")
-            cooldown?.let { limited ->
+            val request = fourKhdImageRequest(chain.request())
+            cooldowns[request.url.host]?.let { limited ->
                 val remaining = limited.duration - (elapsedMillis() - limited.started).coerceAtLeast(0)
                 if (remaining > 0) {
                     throw FourKhdRateLimitException(
@@ -64,9 +83,9 @@ class FourKhdRateLimitInterceptor internal constructor(
                         responseChain = limited.responseChain,
                     )
                 }
-                cooldown = null
+                cooldowns.remove(request.url.host)
             }
-            return checkResponse(chain.proceed(chain.request()))
+            return checkResponse(chain.proceed(request))
         } finally {
             requestLock.unlock()
         }
@@ -81,7 +100,9 @@ class FourKhdRateLimitInterceptor internal constructor(
         val contentType = response.header("Content-Type")
         val responseChain = generateSequence(response) { it.priorResponse }
             .map { FourKhdHttpResponse(it.request.url.toString(), it.code) }.toList().asReversed()
-        cooldown = Cooldown(elapsedMillis(), duration, url, retryAfter, contentType, responseChain)
+        val limited = Cooldown(elapsedMillis(), duration, url, retryAfter, contentType, responseChain)
+        // Include the entry point of a redirect so a new request cannot immediately follow it again.
+        for (step in responseChain) cooldowns[step.requestUrl.toHttpUrl().host] = limited
         response.close()
         // Throw before the generic image awaitSuccess helper discards response metadata.
         throw FourKhdRateLimitException(

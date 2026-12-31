@@ -19,12 +19,31 @@ import kotlin.concurrent.thread
 /** Controlled in-memory/loopback responses only. Never generates public rate-limit traffic. */
 object RateLimitRegressionTest {
     fun run() {
+        checkOriginalImageRouting()
         checkApi429AndCooldown()
         checkFallback429()
         checkRetryAfterParsing()
         checkImagesShareCooldownAndCancellation()
         checkRedirectMetadata()
         println("4KHD controlled 429 checks passed: no fallback/replay, observable origin/header, shared cooldown, cancellable queue")
+    }
+
+    private fun checkOriginalImageRouting() {
+        val url = "https://i0.wp.com/pic.4khd.com/album/a%20b.webp?w=1300"
+        val request = Request.Builder().url(url).build()
+        val routed = fourKhdImageRequest(request)
+        check(routed.url.toString() == "https://pic.4khd.com/album/a%20b.webp")
+        check(routed.header("Referer") == "https://www.4khd.com/")
+        check(request.url.toString() == url)
+        for (other in listOf(url + "&sig=abc", url.replace("pic.4khd.com", "pic.4khd.com.evil"),
+            url.replace("i0.wp.com", "example.test"), url.replace("https:", "http:"))) {
+            val untouched = Request.Builder().url(other).build()
+            check(fourKhdImageRequest(untouched) === untouched)
+        }
+        for (header in listOf("Cookie", "Authorization")) {
+            val privateRequest = request.newBuilder().header(header, "private").build()
+            check(fourKhdImageRequest(privateRequest) === privateRequest)
+        }
     }
 
     private fun checkApi429AndCooldown() {
@@ -90,7 +109,7 @@ object RateLimitRegressionTest {
             sent.incrementAndGet()
             entered.countDown()
             check(release.await(5, TimeUnit.SECONDS))
-            response(chain.request(), 429, "75")
+            response(chain.request(), if (chain.request().url.host == "pic.4khd.com") 429 else 200, "75")
         }.build()
         val client = FourKhdClient(baseClient = transport, rateLimitInterceptor = limiter)
         val image = client.rawHttpClient.newCall(Request.Builder().url("https://i0.wp.com/pic.4khd.com/test.webp?w=1300").build())
@@ -115,15 +134,16 @@ object RateLimitRegressionTest {
         }
         worker.join(5000)
         val original = first as FourKhdRateLimitException
-        check(original.requestUrl.startsWith("https://i0.wp.com/") && original.retryAfter == "75")
-        check(!original.fromCooldown && original.message!!.contains("i0.wp.com"))
+        check(original.requestUrl == "https://pic.4khd.com/test.webp" && original.retryAfter == "75")
+        check(!original.fromCooldown && original.message!!.contains("pic.4khd.com"))
+        check(client.getPosts().isSuccess && sent.get() == 2)
+        client.config = client.config.copy(userAgent = "rebuild")
         repeat(5) {
-            // Model queued preloads, user retry API refresh, and a rebuilt client sharing this limiter.
-            val result = client.getPosts() as FourKhdResult.Failure
-            check(result.httpCode == 429 && result.requestUrl == original.requestUrl)
-            check((result.cause as FourKhdRateLimitException).fromCooldown)
+            val next = client.rawHttpClient.newCall(pending.request())
+            val error = runCatching { next.execute().close() }.exceptionOrNull() as FourKhdRateLimitException
+            check(error.requestUrl == original.requestUrl && error.fromCooldown)
         }
-        check(sent.get() == 1) { "Image cooldown must also stop API refresh from amplifying traffic" }
+        check(sent.get() == 2) { "Only the unrelated catalogue request should pass" }
     }
 
     private fun checkRedirectMetadata() {
