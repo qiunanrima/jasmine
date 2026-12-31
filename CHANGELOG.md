@@ -71,6 +71,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 
 ### Fixed
 - Fix JMComic failing to start in release builds and when an old server stops working.
+- Prevent JMComic from hanging when a connection is retried during startup.
 - Show JMComic and PicACG on the Browse screen even when the device language is not Chinese.
 - Fix a rare startup crash when PicACG checks connection speeds.
 - Keep PicACG signed in when a session expires if the account details are saved.

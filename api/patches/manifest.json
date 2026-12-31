@@ -24,9 +24,9 @@
         "jmcomic-android-support/src",
         "tests"
       ],
-      "tree": "429b08359ad73f71db3aadd642b65791f7520a6e",
+      "tree": "69d4fbb6314ae8f630e411849fcfa66dcee8d518",
       "patch": "JMComic-Api-Java.patch",
-      "sha256": "4bfe952d9ccd7e0b28977ae62d8833ed68238352569b15da670c48e47f59bb78"
+      "sha256": "e6f178db13e2bb8ad9d63c015ba6a467354f04a3cfcaf28439acc8c62aa50bcd"
     },
     {
       "name": "CT-Api-Java",

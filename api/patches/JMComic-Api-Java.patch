@@ -222,18 +222,20 @@ index d421d5234d308aa8a344d3b0f39a5eed6590e15b..d196c1ef7b02ed7cd2674932bacc4007
 +    }
 +}
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
-index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd5104f22f1e 100644
+index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..d8e881954d03bec7ab32299e513f6d98f032b9e1 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
 +++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/AbstractJmClient.java
-@@ -53,6 +53,7 @@ import java.util.concurrent.*;
+@@ -52,7 +52,9 @@ import java.util.*;
+ import java.util.concurrent.*;
  import java.util.concurrent.atomic.AtomicBoolean;
  import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicReference;
  import java.util.function.Consumer;
 +import java.util.function.Supplier;
  import java.util.stream.Collectors;
  
  /**
-@@ -71,6 +72,12 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -71,6 +73,12 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
      protected final CookieManager cookieManager;
      protected final JmDomainManager domainManager;
      protected final CachePool<CacheKey, Object> cachePool;
@@ -246,7 +248,16 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      private final JmClientInitializer initializer;
      private final boolean isExternalExecutor;
      private final int resolvedPoolSize;
-@@ -150,6 +157,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -91,7 +99,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+     protected byte[] encryptedPassword;
+     private final Object initializationLock = new Object();
+     private volatile Future<?> initializationTask;
+-    private volatile Thread initializationThread;
++    private final AtomicReference<Thread> initializationThread = new AtomicReference<>();
+ 
+     protected AbstractJmClient(JmConfiguration config, OkHttpClient httpClient, CookieManager cookieManager, JmDomainManager domainManager) {
+         this.config = Objects.requireNonNull(config);
+@@ -150,6 +158,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       */
      protected abstract void updateDomains();
  
@@ -255,7 +266,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
 +    }
 +
 +    protected final boolean isInitializationThread() {
-+        return Thread.currentThread() == initializationThread;
++        return Thread.currentThread() == initializationThread.get();
 +    }
 +
 +    private <T> T withSessionState(Supplier<T> action) {
@@ -277,7 +288,25 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      /**
       * 启动客户端初始化。
       * 并发或重复调用始终返回同一个 Future，初始化流程只执行一次。
-@@ -247,11 +278,12 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -206,7 +238,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+      * 初始化流程入口：失败时按配置自动重试（带退避），全部失败才对外暴露异常。
+      */
+     private void runInitialization() {
+-        initializationThread = Thread.currentThread();
++        initializationThread.set(Thread.currentThread());
+         try {
+             int maxAttempts = Math.max(1, config.getInitRetryTimes() + 1);
+             long backoffMs = Math.min(60_000L, Math.max(0L, config.getInitRetryBackoffMs()));
+@@ -238,7 +270,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 }
+             }
+         } finally {
+-            initializationThread = null;
++            initializationThread.compareAndSet(Thread.currentThread(), null);
+         }
+     }
+ 
+@@ -247,11 +279,12 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       */
      private void runInitializationAttempt() {
          initializer.ensureActive();
@@ -292,7 +321,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          initializer.ensureActive();
  
          domainManager.enterInitializationContext();
-@@ -262,7 +294,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -262,7 +295,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
          }
          initializer.ensureActive();
  
@@ -301,7 +330,35 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      private void failInitialization(Throwable cause) {
-@@ -321,14 +353,14 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -270,17 +303,21 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+                 ? (JmClientInitializationException) cause
+                 : new JmClientInitializationException("Failed to initialize JMComic client.", cause);
+ 
+-        if (!initializer.markFailed()) {
+-            // 已关闭或已完结，交由 close() 完成收尾
+-            return;
+-        }
++        if (!initializer.isRunning()) return;
+ 
+         logger.error("客户端初始化失败", exception);
+-        domainManager.failInitialization(exception);
++        // A domain waiter can restart immediately on failure. Keep the old attempt in flight
++        // until its resources are closed, and never complete the next attempt's future.
++        CompletableFuture<Void> failedAttempt = initializer.future();
+         try {
+             cleanupOwnedResources(false);
+         } finally {
+-            initializer.completeFailure(exception);
++            boolean failed;
++            synchronized (initializationLock) {
++                failed = initializer.markFailed();
++                if (failed) domainManager.failInitialization(exception);
++            }
++            if (failed) failedAttempt.completeExceptionally(exception);
+         }
+     }
+ 
+@@ -321,14 +358,14 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * value -> 失败计数，0 表示正常，-1 表示不可达
       */
      public Map<String, Integer> getDomainStates() {
@@ -318,7 +375,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -433,7 +465,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -433,7 +470,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
              jmResponse.requireSuccess();
              byte[] content = jmResponse.getContent();
              // 如果是.gif，不进行解密（GIF 图片未经过禁漫加密）
@@ -327,7 +384,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
                  return content;
              }
              // 对图片进行解密（禁漫图片使用异或/位移等算法加密）
-@@ -525,7 +557,9 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -525,7 +562,9 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
  
      @Override
      public void downloadImage(String imageUrl, Path path) throws IOException {
@@ -338,7 +395,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          downloadImage(jmImage, path);
      }
  
-@@ -775,6 +809,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -775,6 +814,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
  
          // 谁先完成先处理谁 —— 边拉章节边提交图片任务
          ConcurrentHashMap<JmImage, Exception> allFailedTasks = new ConcurrentHashMap<>();
@@ -346,7 +403,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          List<CompletableFuture<Path>> imageFutures = new ArrayList<>();
          AtomicInteger totalImages = new AtomicInteger(0);
          AtomicInteger completedImages = new AtomicInteger(0);
-@@ -792,20 +827,27 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -792,20 +832,27 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
                  break;
              }
  
@@ -375,7 +432,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
              }
  
              // 该章节获取成功，立即提交其图片任务
-@@ -848,6 +890,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -848,6 +895,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
              }
          }
  
@@ -383,7 +440,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          // 等所有图片下完
          try {
              CompletableFuture.allOf(imageFutures.toArray(new CompletableFuture[0])).join();
-@@ -860,7 +903,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -860,7 +908,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
                  .map(CompletableFuture::join)
                  .collect(Collectors.toList());
  
@@ -392,7 +449,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          logger.info("本子 {} 下载完成. 成功图片数: {}, 失败图片数: {}",
                  album.getTitle(), downloadResult.getSuccessfulFiles().size(), downloadResult.getFailedTasks().size());
          return downloadResult;
-@@ -889,6 +932,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -889,6 +937,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
  
          // 谁先完成先处理谁 —— 边拉章节边提交图片任务
          ConcurrentHashMap<JmImage, Exception> allFailedTasks = new ConcurrentHashMap<>();
@@ -400,7 +457,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          List<CompletableFuture<Path>> imageFutures = new ArrayList<>();
  
          for (int i = 0; i < totalPhotos; i++) {
-@@ -901,20 +945,25 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -901,20 +950,25 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
                  break;
              }
  
@@ -427,7 +484,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
              }
  
              // 该章节获取成功，立即提交其图片任务
-@@ -933,6 +982,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -933,6 +987,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
              }
          }
  
@@ -435,7 +492,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          // 等所有图片下完
          try {
              CompletableFuture.allOf(imageFutures.toArray(new CompletableFuture[0])).join();
-@@ -945,12 +995,21 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -945,12 +1000,21 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
                  .map(CompletableFuture::join)
                  .collect(Collectors.toList());
  
@@ -458,7 +515,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      // == DownloadRequest 入口 ==
  
      @Override
-@@ -1094,7 +1153,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1094,7 +1158,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @return 通用禁漫响应类
       */
      public JmResponse executeRequest(Request request) throws ResponseException, NetworkException {
@@ -490,7 +547,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
              String dateHeader = response.header("Date");
              if (dateHeader != null) {
                  try {
-@@ -1138,18 +1220,16 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1138,18 +1225,16 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @param userId        用户ID
       * @param cookieStrings Cookie 列表
       */
@@ -517,7 +574,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
          }
      }
  
-@@ -1158,14 +1238,8 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1158,14 +1243,8 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       *
       * @return Cookie 字符串列表
       */
@@ -534,7 +591,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1225,10 +1299,16 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1225,10 +1304,16 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
      /**
       * 清除登录会话缓存
       */
@@ -555,7 +612,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1262,7 +1342,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1262,7 +1347,30 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
      }
  
      protected Request.Builder getPostRequestBuilder(HttpUrl url, RequestBody requestBody) {
@@ -587,7 +644,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1297,6 +1400,36 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1297,6 +1405,36 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
  
      // == 缓存辅助方法 ==
  
@@ -624,7 +681,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      /**
       * 获取本子缓存
       *
-@@ -1304,7 +1437,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1304,7 +1442,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @return 本子详情
       */
      protected JmAlbum getCachedJmAlbum(String albumId) {
@@ -637,7 +694,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1314,7 +1451,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1314,7 +1456,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @return 章节详情
       */
      protected JmPhoto getCachedJmPhoto(String photoId) {
@@ -650,7 +707,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1323,9 +1464,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1323,9 +1469,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @return 收藏夹详情
       */
      protected JmFavoritePage getCachedJmFavoritePage(FavoriteQuery query) {
@@ -665,7 +722,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1334,7 +1479,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1334,7 +1484,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @param album 本子详情
       */
      protected void cacheJmAlbum(JmAlbum album) {
@@ -678,7 +735,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1343,7 +1492,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1343,7 +1497,11 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @param photo 章节详情
       */
      protected void cacheJmPhoto(JmPhoto photo) {
@@ -691,7 +748,7 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
-@@ -1352,9 +1505,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+@@ -1352,9 +1510,13 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
       * @param favoritePage 收藏夹详情
       */
      protected void cacheJmFavoritePage(JmFavoritePage favoritePage) {
@@ -706,6 +763,26 @@ index 91a81fe661a3ff73b0ab3794f144e55236f1f8a9..4e5f3b2e33a37f0a6d00fd84ef1dbd51
      }
  
      /**
+@@ -1411,7 +1573,7 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+         }
+ 
+         Future<?> task = initializationTask;
+-        boolean waitForExecutor = Thread.currentThread() != initializationThread;
++        boolean waitForExecutor = !isInitializationThread();
+ 
+         domainManager.closeInitialization();
+         if (task != null) {
+@@ -1427,10 +1589,6 @@ public abstract class AbstractJmClient implements JmClient, JmDownloadClient {
+     }
+ 
+     private void cleanupOwnedResources(boolean waitForExecutor) {
+-        // 客户端已被重新初始化接管时跳过清理，避免误伤新纪元的资源
+-        if (initializer.state() == JmClientInitializer.InitState.RUNNING) {
+-            return;
+-        }
+         if (!resourcesClosed.compareAndSet(false, true)) {
+             return;
+         }
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java
 index 96e1caca0bd374688e8a3e01cdbbcec9a002a82c..d00f04391073af6399c8991cfd1ce006309a21c7 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/client/impl/JmApiClient.java
@@ -2167,6 +2244,69 @@ index 0000000000000000000000000000000000000000..52f834678386c16adf0e13c0a0c90844
 +        }
 +    }
 +}
+diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ClientInitializationRetryTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ClientInitializationRetryTest.java
+index a9276fc63ceb273ac7a099d4b8881d10bb35013f..fe32d359eed8ca350735c04af0af25e87c9593cc 100644
+--- a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ClientInitializationRetryTest.java
++++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ClientInitializationRetryTest.java
+@@ -38,12 +38,16 @@ class ClientInitializationRetryTest {
+         volatile boolean failAll;
+ 
+         FlakyInitClient(int initRetryTimes, long initRetryBackoffMs) {
++            this(initRetryTimes, initRetryBackoffMs, new okhttp3.OkHttpClient());
++        }
++
++        FlakyInitClient(int initRetryTimes, long initRetryBackoffMs, okhttp3.OkHttpClient httpClient) {
+             super(JmConfiguration.builder()
+                             .clientType(ClientType.API)
+                             .initRetryTimes(initRetryTimes)
+                             .initRetryBackoffMs(initRetryBackoffMs)
+                             .build(),
+-                    new okhttp3.OkHttpClient(),
++                    httpClient,
+                     new java.net.CookieManager(),
+                     new JmDomainManager(List.of("18comic.vip")));
+         }
+@@ -368,6 +372,40 @@ class ClientInitializationRetryTest {
+         }
+     }
+ 
++    @Test
++    void retryDuringFailureCleanupCannotStrandTheFirstFuture() throws Exception {
++        CompletableFuture<Void> cleanupStarted = new CompletableFuture<>();
++        CompletableFuture<Void> finishCleanup = new CompletableFuture<>();
++        var executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1) {
++            @Override
++            public void shutdown() {
++                super.shutdown();
++                cleanupStarted.complete(null);
++                finishCleanup.orTimeout(15, TimeUnit.SECONDS).join();
++            }
++        };
++        var transport = new okhttp3.OkHttpClient.Builder().dispatcher(new okhttp3.Dispatcher(executor)).build();
++        try (FlakyInitClient client = new FlakyInitClient(0, 0, transport)) {
++            client.failuresBeforeSuccess = 1;
++            var first = client.initializeAsync();
++            try {
++                cleanupStarted.get(10, TimeUnit.SECONDS);
++                var duringCleanup = client.initializeAsync();
++                assertSame(first, duringCleanup, "cleanup is still part of the failed attempt");
++            } finally {
++                finishCleanup.complete(null);
++            }
++            ExecutionException error = assertThrows(ExecutionException.class, () -> first.get(10, TimeUnit.SECONDS));
++            assertInstanceOf(JmClientInitializationException.class, error.getCause());
++            var retry = client.initializeAsync();
++            assertNotSame(first, retry);
++            retry.get(10, TimeUnit.SECONDS);
++            assertTrue(first.isCompletedExceptionally());
++            assertTrue(client.isInitialized());
++            assertEquals(2, client.initializeCalls.get());
++        }
++    }
++
+     @Test
+     @DisplayName("阻塞等待初始化的调用方在失败后可触发自愈")
+     void blockedCallerTriggersSelfHealing() throws Exception {
 diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DomainSnapshotRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/DomainSnapshotRegressionTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..b33f7508df81e3dc608a8e9c92ab31b2ddf09240
