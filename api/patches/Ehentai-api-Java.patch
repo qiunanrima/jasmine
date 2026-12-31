@@ -570,10 +570,10 @@ index a36c5fcdbc500ad8ad9792b6954ba8b9aee7d221..f3169ca066bc73ddc5c4b9693a637d64
      }
  }
 diff --git a/src/main/kotlin/com/ehapi/EhClient.kt b/src/main/kotlin/com/ehapi/EhClient.kt
-index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944e6c17b10 100644
+index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d8403140047445900fafc 100644
 --- a/src/main/kotlin/com/ehapi/EhClient.kt
 +++ b/src/main/kotlin/com/ehapi/EhClient.kt
-@@ -55,14 +55,22 @@ class EhClient @JvmOverloads constructor(
+@@ -55,14 +55,30 @@ class EhClient @JvmOverloads constructor(
      var config: EhConfig = config
          private set
  
@@ -588,17 +588,25 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
 +        get() = cookieState.value
 +        set(value) {
 +            cookieState = CookieState(value, explicit = true)
++            searchCursors.clear()
 +        }
  
      @Volatile
      private var baseClient: OkHttpClient? = baseClient
  
      private val gson = Gson()
-+    private val searchCursors = java.util.concurrent.ConcurrentHashMap<String, HttpUrl>()
++    // A query owns its cursor chain. Reconfiguration drops the chain even if an earlier call
++    // is still parsing its response. Keep only a small LRU of recent searches.
++    private val searchCursors = java.util.Collections.synchronizedMap(
++        object : LinkedHashMap<HttpUrl, java.util.TreeMap<Int, HttpUrl>>(16, 0.75f, true) {
++            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HttpUrl, java.util.TreeMap<Int, HttpUrl>>?) =
++                size > 32
++        },
++    )
  
      @Volatile
      private var httpClient: OkHttpClient = buildHttpClient(config, baseClient)
-@@ -85,13 +93,17 @@ class EhClient @JvmOverloads constructor(
+@@ -85,8 +101,11 @@ class EhClient @JvmOverloads constructor(
      /** 替换当前配置并重新初始化 HTTP 传输层。 / Updates configuration. */
      fun updateConfig(newConfig: EhConfig) {
          this.config = newConfig
@@ -611,13 +619,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
      }
  
      /** 更新 Cookie 凭据。 / Updates cookie. */
-     fun updateCookie(cookie: String?) {
-         this.cookie = cookie
-+        searchCursors.clear()
-     }
- 
-     /**
-@@ -100,8 +112,13 @@ class EhClient @JvmOverloads constructor(
+@@ -100,8 +119,13 @@ class EhClient @JvmOverloads constructor(
       */
      fun getEffectiveBaseUrl(): String {
          val base = config.normalizedBaseUrl()
@@ -633,7 +635,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
          if (base.contains("exhentai.org") && !hasIgneous) {
              return "https://e-hentai.org/"
          }
-@@ -110,6 +127,20 @@ class EhClient @JvmOverloads constructor(
+@@ -110,6 +134,20 @@ class EhClient @JvmOverloads constructor(
  
      private fun buildHttpClient(cfg: EhConfig, base: OkHttpClient? = null): OkHttpClient {
          val builder = base?.newBuilder() ?: OkHttpClient.Builder()
@@ -654,7 +656,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
          if (cfg.dnsIps.isNotEmpty()) {
              builder.dns(EhNetworking.dns(cfg.dnsIps))
          }
-@@ -153,10 +184,10 @@ class EhClient @JvmOverloads constructor(
+@@ -153,10 +191,10 @@ class EhClient @JvmOverloads constructor(
              // 5. Cookie: 直连模式下自动追加 nw=1 绕过警告，并合并用户 Cookie
              val customCookie = this.cookie
              val existingCookie = original.header(EhConstants.HEADER_COOKIE)
@@ -668,7 +670,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
                  reqBuilder.header(EhConstants.HEADER_COOKIE, customCookie)
              }
  
-@@ -205,14 +236,19 @@ class EhClient @JvmOverloads constructor(
+@@ -205,14 +243,19 @@ class EhClient @JvmOverloads constructor(
          customParser: ((String) -> T)? = null,
      ): CompletableFuture<EhResult<T>> {
          val future = CompletableFuture<EhResult<T>>()
@@ -691,7 +693,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
              }
          })
          return future
-@@ -225,7 +261,11 @@ class EhClient @JvmOverloads constructor(
+@@ -225,7 +268,11 @@ class EhClient @JvmOverloads constructor(
      ): EhResult<T> {
          response.use { resp ->
              val code = resp.code
@@ -704,7 +706,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
  
              if (!resp.isSuccessful) {
                  var errorMsg: String? = null
-@@ -276,7 +316,7 @@ class EhClient @JvmOverloads constructor(
+@@ -276,7 +323,7 @@ class EhClient @JvmOverloads constructor(
          }
      }
  
@@ -713,7 +715,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
          val element = JsonParser.parseString(body)
          if (element.isJsonObject) {
              val obj = element.asJsonObject
-@@ -325,24 +365,46 @@ class EhClient @JvmOverloads constructor(
+@@ -325,24 +372,48 @@ class EhClient @JvmOverloads constructor(
          return executeRequest(request, EhSearchResponse::class.java)
      }
  
@@ -725,49 +727,58 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
 +        if (config.isDirectSite()) searchDirect("", page, "popular") else searchProxy("", page)
 +
 +    private fun searchDirect(query: String, page: Int, path: String = ""): EhResult<EhSearchResponse> {
-+        val key = "${getEffectiveBaseUrl()}|$path|${query.trim()}"
 +        val requestedPage = page.coerceAtLeast(1)
-+        if (requestedPage > 1 && searchCursors["$key|$requestedPage"] == null) {
-+            val previous = searchDirect(query, requestedPage - 1, path)
-+            if (previous is EhResult.Failure) return previous
-+            if (searchCursors["$key|$requestedPage"] == null) {
-+                return EhResult.success(EhSearchResponse(requestedPage, false, emptyList()))
-+            }
-+        }
-+        val httpUrl = searchCursors["$key|$requestedPage"].takeIf { requestedPage > 1 }
-+            ?: (getEffectiveBaseUrl() + path).toHttpUrlOrNull()
++        val firstUrl = (getEffectiveBaseUrl() + path).toHttpUrlOrNull()
              ?.newBuilder()
-             ?.apply {
-                 if (query.isNotBlank()) {
-                     addQueryParameter("f_search", query.trim())
-                 }
+-            ?.apply {
+-                if (query.isNotBlank()) {
+-                    addQueryParameter("f_search", query.trim())
+-                }
 -                if (targetPage > 0) {
 -                    addQueryParameter("page", targetPage.toString())
 -                }
-             }
+-            }
++            ?.apply { if (query.isNotBlank()) addQueryParameter("f_search", query.trim()) }
              ?.build()
              ?: return EhResult.failure(message = "Invalid URL")
++        val cursors = synchronized(searchCursors) {
++            searchCursors.getOrPut(firstUrl) { java.util.TreeMap<Int, HttpUrl>().apply { put(1, firstUrl) } }
++        }
  
-         val request = Request.Builder().url(httpUrl).get().build()
-         return executeRequest(request, EhSearchResponse::class.java) { html ->
+-        val request = Request.Builder().url(httpUrl).get().build()
+-        return executeRequest(request, EhSearchResponse::class.java) { html ->
 -            com.ehapi.parser.EhParser.parseGalleryList(html, requestedPage = page)
-+            val doc = org.jsoup.Jsoup.parse(html, httpUrl.toString())
-+            val parsed = com.ehapi.parser.EhParser.parseGalleryList(html, requestedPage = requestedPage)
-+            // Re-fetching any page invalidates every cursor derived from its old response.
-+            searchCursors.keys.removeIf {
-+                it.startsWith("$key|") && (it.substringAfterLast('|').toIntOrNull() ?: 0) > requestedPage
++        // Recover missing intermediate cursors iteratively. A large page number must not
++        // overflow the stack, and a stale or circular link must not repeat the first page.
++        synchronized(cursors) {
++            var current = cursors.floorKey(requestedPage)
++            while (true) {
++                val url = cursors.getValue(current)
++                val request = Request.Builder().url(url).get().build()
++                val result = executeRequest(request, EhSearchResponse::class.java) { html ->
++                    val doc = org.jsoup.Jsoup.parse(html, url.toString())
++                    val parsed = com.ehapi.parser.EhParser.parseGalleryList(html, requestedPage = current)
++                    val next = com.ehapi.parser.EhParser.nextPageHref(doc)
++                        ?.let { url.resolve(it) }?.newBuilder()?.fragment(null)?.build()
++                        ?.takeIf {
++                            it.scheme == firstUrl.scheme && it.host == firstUrl.host && it.port == firstUrl.port &&
++                                it.username.isEmpty() && it.password.isEmpty()
++                        }
++                    cursors.tailMap(current, false).clear()
++                    val canAdvance = next != null && current < Int.MAX_VALUE && !cursors.containsValue(next)
++                    if (canAdvance) cursors[current + 1] = checkNotNull(next)
++                    parsed.setHasMore(canAdvance)
++                    parsed
++                }
++                if (result is EhResult.Failure || current == requestedPage) return result
++                if (!cursors.containsKey(++current)) {
++                    return EhResult.success(EhSearchResponse(requestedPage, false, emptyList()))
++                }
 +            }
-+            val next = doc.selectFirst("a#dnext[href], a#unext[href]")?.absUrl("href")?.toHttpUrlOrNull()
-+            if (next != null && next.host == httpUrl.host) {
-+                searchCursors["$key|${requestedPage + 1}"] = next
-+            } else {
-+                searchCursors.remove("$key|${requestedPage + 1}")
-+            }
-+            parsed
          }
      }
  
-@@ -395,6 +457,7 @@ class EhClient @JvmOverloads constructor(
+@@ -395,6 +466,7 @@ class EhClient @JvmOverloads constructor(
              detail.tags = meta.tags ?: emptyList()
              return EhResult.success(detail)
          }
@@ -775,7 +786,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
  
          // 2. 回退到直接抓取画廊页面
          val detailUrl = "${getEffectiveBaseUrl()}g/$gid/$token/"
-@@ -432,13 +495,36 @@ class EhClient @JvmOverloads constructor(
+@@ -432,13 +504,36 @@ class EhClient @JvmOverloads constructor(
          val parsed = parseComicId(comicId)
              ?: return EhResult.failure(message = "Invalid comicId format: $comicId (expected gid_token)")
          val (gid, token) = parsed
@@ -818,7 +829,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
      }
  
      /**
-@@ -448,9 +534,14 @@ class EhClient @JvmOverloads constructor(
+@@ -448,9 +543,14 @@ class EhClient @JvmOverloads constructor(
       */
      fun resolveViewerImage(viewerUrl: String): EhResult<String> {
          val request = Request.Builder().url(viewerUrl).get().build()
@@ -836,7 +847,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
          }
      }
  
-@@ -562,7 +653,7 @@ class EhClient @JvmOverloads constructor(
+@@ -562,7 +662,7 @@ class EhClient @JvmOverloads constructor(
          val listRes = getGalleryMetadataList(listOf(gid to token))
          return when (listRes) {
              is EhResult.Success -> {
@@ -845,7 +856,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
                  if (item != null) {
                      EhResult.success(item, listRes.httpCode)
                  } else {
-@@ -580,25 +671,43 @@ class EhClient @JvmOverloads constructor(
+@@ -580,25 +680,43 @@ class EhClient @JvmOverloads constructor(
       * @param gidList 画廊 gid 与 token 对列表
       */
      fun getGalleryMetadataList(gidList: List<Pair<Long, String>>): EhResult<List<EhGalleryMetadata>> {
@@ -899,7 +910,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..50f5349a971b6eb37fe0903af2cc0944
      }
  
      /**
-@@ -628,6 +737,7 @@ class EhClient @JvmOverloads constructor(
+@@ -628,6 +746,7 @@ class EhClient @JvmOverloads constructor(
      }
  
      companion object {
@@ -1089,7 +1100,7 @@ index 1d0c0dc6334f27cb9489ccc5ee9efc2d7205e90d..e4a2b76c0a2ff6d660914c6b4e3e50bb
  
                      val current = completedCount.incrementAndGet()
 diff --git a/src/main/kotlin/com/ehapi/parser/EhParser.kt b/src/main/kotlin/com/ehapi/parser/EhParser.kt
-index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e30f0ea578 100644
+index 5ab171f26915eebb41177e40efa056f80cbb5a79..e36ad78951686a18c68fe666c81d697530c6156d 100644
 --- a/src/main/kotlin/com/ehapi/parser/EhParser.kt
 +++ b/src/main/kotlin/com/ehapi/parser/EhParser.kt
 @@ -42,7 +42,7 @@ object EhParser {
@@ -1143,10 +1154,20 @@ index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e3
  
                  var pages: Int? = null
                  val pagesMatcher = PATTERN_PAGES.matcher(elem.text())
-@@ -109,9 +115,22 @@ object EhParser {
+@@ -109,18 +115,18 @@ object EhParser {
              }
          }
  
+-        // 3. 判断是否有下一页 (分页导航 table.ptt 或 div.searchnav)
+-        var hasNext = false
+-        val ptt = doc.selectFirst("table.ptt, div.searchnav")
+-        if (ptt != null) {
+-            val nextLink = ptt.selectFirst("a#unext")
+-                ?: ptt.select("td").lastOrNull()?.selectFirst("a")
+-            if (nextLink != null && nextLink.hasAttr("href")) {
+-                val href = nextLink.attr("href")
+-                hasNext = href.contains("page=") || href.contains("next=") || href.contains("?p=")
+-            }
 +        val emptyResult = doc.select("p").any {
 +            it.text().trim().matches(Regex("No hits(?: found)?[.!]?", RegexOption.IGNORE_CASE))
 +        }
@@ -1154,19 +1175,32 @@ index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e3
 +            (galleries.isEmpty() && doc.selectFirst(".itg, a#dnext[href], a#unext[href]") == null && !emptyResult)
 +        ) {
 +            throw java.io.IOException("Gallery list unavailable; check account access or IP limits")
-+        }
+         }
+ 
++        // 3. 判断是否有下一页 (分页导航 table.ptt 或 div.searchnav)
++        val hasNext = nextPageHref(doc) != null
 +
-         // 3. 判断是否有下一页 (分页导航 table.ptt 或 div.searchnav)
-         var hasNext = false
-+        val cursorLink = doc.selectFirst("a#dnext[href], a#unext[href]")
-         val ptt = doc.selectFirst("table.ptt, div.searchnav")
-+        if (cursorLink != null) {
-+            hasNext = cursorLink.attr("href").isNotBlank()
+         return EhSearchResponse(
+             requestedPage,
+             hasNext,
+@@ -128,6 +134,16 @@ object EhParser {
+         )
+     }
+ 
++    internal fun nextPageHref(doc: org.jsoup.nodes.Document): String? {
++        val cursor = doc.select("a#dnext[href], a#unext[href]").firstNotNullOfOrNull {
++            it.attr("href").trim().takeIf { href -> href.isNotEmpty() && !href.startsWith('#') }
 +        }
-         if (ptt != null) {
-             val nextLink = ptt.selectFirst("a#unext")
-                 ?: ptt.select("td").lastOrNull()?.selectFirst("a")
-@@ -135,9 +154,11 @@ object EhParser {
++        if (cursor != null) return cursor
++        val legacy = doc.selectFirst("table.ptt, div.searchnav")?.select("td")?.lastOrNull()
++            ?.selectFirst("a[href]")?.attr("href")?.trim()
++        return legacy?.takeIf { Regex("[?&](page|next|p)=").containsMatchIn(it) }
++    }
++
+     /**
+      * 解析画廊详情页面 (https://e-hentai.org/g/{gid}/{token}/)。
+      */
+@@ -135,9 +151,11 @@ object EhParser {
          val doc = Jsoup.parse(html)
          val comicId = "${gid}_$token"
  
@@ -1181,7 +1215,7 @@ index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e3
          val titleJpn = doc.selectFirst("#gj")?.text()?.trim()
  
          // 封面图
-@@ -168,21 +189,6 @@ object EhParser {
+@@ -168,21 +186,6 @@ object EhParser {
              }
          }
  
@@ -1203,7 +1237,7 @@ index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e3
          // 标签解析
          val tags = mutableListOf<String>()
          val tagRows = doc.select("#taglist tr")
-@@ -211,6 +217,15 @@ object EhParser {
+@@ -211,6 +214,15 @@ object EhParser {
          return detail
      }
  
@@ -1219,7 +1253,7 @@ index 5ab171f26915eebb41177e40efa056f80cbb5a79..5cf226c8ebb0c3ac60e853023325f1e3
      /**
       * 解析画廊缩略图预览列表 (#gdt)。
       *
-@@ -253,10 +268,14 @@ object EhParser {
+@@ -253,10 +265,14 @@ object EhParser {
      /**
       * 解析单张大图阅读页面 (#i3)，提取真实原图或全屏显示图片 URL。
       */
@@ -1766,10 +1800,10 @@ index 0000000000000000000000000000000000000000..9f340eb34f728c42ee4bda53950533f7
 +}
 diff --git a/src/test/kotlin/com/ehapi/EhFullRepairRegressionTest.kt b/src/test/kotlin/com/ehapi/EhFullRepairRegressionTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..e763740b0497ec0e4afdc13c4d5aebd71c3d7811
+index 0000000000000000000000000000000000000000..c6b522054a342db30b76644cbfb19f9b8fe5488f
 --- /dev/null
 +++ b/src/test/kotlin/com/ehapi/EhFullRepairRegressionTest.kt
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,231 @@
 +package com.ehapi
 +
 +import com.ehapi.parser.EhParser
@@ -1967,6 +2001,38 @@ index 0000000000000000000000000000000000000000..e763740b0497ec0e4afdc13c4d5aebd7
 +        assertEquals("truncated", sync.cause!!.message)
 +        assertEquals(sync.message, async.message)
 +        assertTrue(closed.all { it.get() })
++    }
++
++    @Test
++    fun `large page on a short list stops at the end without recursion`() {
++        var calls = 0
++        val client = client {
++            calls++
++            response(it, "<p>No hits found.</p>")
++        }
++        val page = client.searchComics("test", Int.MAX_VALUE).getOrThrow()
++        assertEquals(Int.MAX_VALUE, page.page)
++        assertFalse(page.isHasMore)
++        assertEquals(1, calls)
++    }
++
++    @Test
++    fun `legacy pagination and circular links agree with the actual cursor cache`() {
++        val seen = mutableListOf<String?>()
++        val client = client {
++            seen += it.url.queryParameter("page")
++            response(it, "<p>No hits found.</p><table class='ptt'><tr><td><a href='/?page=2'>Next</a></td></tr></table>")
++        }
++        assertTrue(client.searchComics().getOrThrow().isHasMore)
++        assertFalse(client.searchComics("", 2).getOrThrow().isHasMore)
++        assertEquals(listOf(null, "2"), seen)
++    }
++
++    @ParameterizedTest
++    @ValueSource(strings = ["//other.test/?next=1", "http://e-hentai.org/?next=1", "#", "/"])
++    fun `invalid cursor is never followed or advertised`(link: String) {
++        val client = client { response(it, "<p>No hits found.</p><a id='dnext' href='$link'>Next</a>") }
++        assertFalse(client.searchComics().getOrThrow().isHasMore)
 +    }
 +}
 diff --git a/src/test/kotlin/com/ehapi/EhRegressionTest.kt b/src/test/kotlin/com/ehapi/EhRegressionTest.kt

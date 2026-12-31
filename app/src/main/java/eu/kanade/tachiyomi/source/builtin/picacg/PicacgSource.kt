@@ -9,6 +9,7 @@ import androidx.preference.PreferenceScreen
 import com.picaapi.FilePicaTokenStore
 import com.picaapi.Pica
 import com.picaapi.PicaClient
+import com.picaapi.PicaSession
 import com.picaapi.PicaConfig
 import com.picaapi.PicaImageQuality
 import com.picaapi.PicaNetworking
@@ -69,7 +70,7 @@ class PicacgSource(
         ?: PicaConfig.DEFAULT_BASE_URL
 
     private val tokenStore = FilePicaTokenStore(File(context.filesDir, "picacg_token.txt"))
-    private val session = PicacgSession({ picaClient }, tokenStore)
+    private val session = PicaSession({ picaClient }, tokenStore)
 
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val commentPermissions = MutableStateFlow<Map<String, Boolean>>(emptyMap())
@@ -685,7 +686,14 @@ class PicacgSource(
             summary = "%s"
             dialogTitle = "输入 API 根地址"
             setOnPreferenceChangeListener { _, newValue ->
-                picaClient.updateConfig(picaClient.config.copy(baseUrl = newValue.toString()))
+                val updated = picaClient.config.copy(baseUrl = newValue.toString().trim())
+                val endpoint = runCatching { updated.normalizedBaseUrl() }.getOrNull()
+                    ?: return@setOnPreferenceChangeListener false
+                if (endpoint != picaClient.config.normalizedBaseUrl()) {
+                    // Neither a saved password nor a bearer token belongs on a different API endpoint.
+                    logout()
+                    picaClient.updateConfig(updated)
+                }
                 true
             }
         }

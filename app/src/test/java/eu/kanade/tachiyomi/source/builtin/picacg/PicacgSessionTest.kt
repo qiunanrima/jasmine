@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.source.builtin.picacg
 
 import com.picaapi.PicaClient
+import com.picaapi.PicaSession
 import com.picaapi.PicaConfig
 import com.picaapi.PicaException
 import com.picaapi.PicaTokenStore
@@ -73,7 +74,7 @@ class PicacgSessionTest {
             }
             val client = PicaClient(PicaConfig(baseUrl = server.url))
             val store = Store().apply { beforeSave = { saves.incrementAndGet() } }
-            val session = PicacgSession({
+            val session = PicaSession({
                 if (clientReads.incrementAndGet() == 2) joined.countDown()
                 client
             }, store)
@@ -114,7 +115,7 @@ class PicacgSessionTest {
             }
             val client = PicaClient(PicaConfig(baseUrl = server.url))
             val store = Store()
-            val session = PicacgSession({
+            val session = PicaSession({
                 if (clientReads.incrementAndGet() == 2) joined.countDown()
                 client
             }, store)
@@ -161,7 +162,7 @@ class PicacgSessionTest {
                 val client = PicaClient(PicaConfig(baseUrl = server.url))
                 val savedTokens = mutableListOf<String?>()
                 val store = Store().apply { beforeSave = { savedTokens.add(it) } }
-                val session = PicacgSession({
+                val session = PicaSession({
                     if (clientReads.incrementAndGet() == 2) joined.countDown()
                     client
                 }, store)
@@ -214,7 +215,7 @@ class PicacgSessionTest {
             }
             val client = PicaClient(PicaConfig(baseUrl = server.url))
             val store = Store()
-            val session = PicacgSession({
+            val session = PicaSession({
                 if (clientReads.incrementAndGet() == 2) joined.countDown()
                 client
             }, store)
@@ -247,7 +248,7 @@ class PicacgSessionTest {
                 }
                 val client = PicaClient(PicaConfig(baseUrl = server.url))
                 val store = Store()
-                val session = PicacgSession({ client }, store)
+                val session = PicaSession({ client }, store)
                 var password: String? = "old-password"
                 val login = CompletableFuture.supplyAsync {
                     runCatching {
@@ -287,7 +288,7 @@ class PicacgSessionTest {
             }
             val client = PicaClient(PicaConfig(baseUrl = server.url))
             val store = Store()
-            val session = PicacgSession({ client }, store)
+            val session = PicaSession({ client }, store)
             var savedAccount: String? = null
             val old = CompletableFuture.supplyAsync {
                 runCatching {
@@ -322,7 +323,7 @@ class PicacgSessionTest {
                     }
                 }
             }
-            val session = PicacgSession({ client }, store)
+            val session = PicaSession({ client }, store)
             var password: String? = null
             val login = CompletableFuture.runAsync { session.login("new", "password") { password = "password" } }
             entered.awaitChecked()
@@ -345,7 +346,7 @@ class PicacgSessionTest {
         Server().use { server ->
             val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "account-A"))
             val store = Store().apply { value = "account-A" }
-            val session = PicacgSession({ client }, store)
+            val session = PicaSession({ client }, store)
             val snapshot = session.snapshot()
             val authorizations = mutableListOf<String>()
             server.handler.set {
@@ -389,7 +390,7 @@ class PicacgSessionTest {
                 this.token = token
             }
         }
-        val session = PicacgSession({ client }, store)
+        val session = PicaSession({ client }, store)
         val restore = CompletableFuture.runAsync { session.ensureLoggedIn { null } }
         entered.awaitChecked()
         val logout = CompletableFuture.runAsync { session.logout {} }
@@ -409,7 +410,7 @@ class PicacgSessionTest {
                 """{"data":{"token":"account-B"}}"""
             }
             val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "account-A"))
-            val session = PicacgSession({ client }, Store())
+            val session = PicaSession({ client }, Store())
             val login = CompletableFuture.runAsync { session.login("B", "synthetic") {} }
             val snapshot = try {
                 entered.awaitChecked()
@@ -442,7 +443,7 @@ class PicacgSessionTest {
                 }
                 val client = PicaClient(PicaConfig(baseUrl = server.url))
                 val store = Store().apply { value = "old" }
-                val session = PicacgSession({ client }, store)
+                val session = PicaSession({ client }, store)
                 session.authenticated({ "user" to "password" }) { it.getCategories().getOrThrow() }
                 check(seen == listOf("old", "login", "fresh"))
                 check(store.value == "fresh" && client.authorization == "fresh")
@@ -453,7 +454,7 @@ class PicacgSessionTest {
     @Test fun `concurrent expired requests share renewal and a late rejection reuses the result`() {
         Server().use { server ->
             val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "old"))
-            val session = PicacgSession({ client }, Store())
+            val session = PicaSession({ client }, Store())
             val pending = CountDownLatch(2)
             val releaseLate = CountDownLatch(1)
             val logins = AtomicInteger()
@@ -485,7 +486,7 @@ class PicacgSessionTest {
     @Test fun `JWT expiry renews before first request and repeated denial cannot loop`() {
         Server().use { server ->
             val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "a.eyJleHAiOjF9.b"))
-            val session = PicacgSession({ client }, Store())
+            val session = PicaSession({ client }, Store())
             val logins = AtomicInteger()
             server.handler.set {
                 logins.incrementAndGet()
@@ -506,7 +507,7 @@ class PicacgSessionTest {
     @Test fun `denial after logout or account switch never replays as another account`() {
         Server().use { server ->
             val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "old"))
-            val session = PicacgSession({ client }, Store())
+            val session = PicaSession({ client }, Store())
             val old = session.snapshot()
             var calls = 0
             assertThrows(IllegalStateException::class.java) {
@@ -524,7 +525,7 @@ class PicacgSessionTest {
     @Test fun `unrelated failures do not replay and missing credentials clear rejected token`() {
         val client = PicaClient(PicaConfig(authorization = "old"))
         val store = Store().apply { value = "old" }
-        val session = PicacgSession({ client }, store)
+        val session = PicaSession({ client }, store)
         var calls = 0
         for (status in listOf(null, 403, 429, 500)) {
             assertThrows(PicaException::class.java) {

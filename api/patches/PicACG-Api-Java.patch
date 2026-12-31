@@ -936,6 +936,220 @@ index 74b7b71976e3ac52954dc1236d900566fb47a9df..b9ef6fabab5f0e0597853ec4359fca4d
  
          /** 构造等价的 [PicaException]。 / Converts to an equivalent [PicaException]. */
          fun toException(): PicaException = PicaException(
+diff --git a/src/main/kotlin/com/picaapi/PicaSession.kt b/src/main/kotlin/com/picaapi/PicaSession.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa24208b5b80f7
+--- /dev/null
++++ b/src/main/kotlin/com/picaapi/PicaSession.kt
+@@ -0,0 +1,208 @@
++package com.picaapi
++
++import com.google.gson.JsonParser
++import com.picacomic.fregata.objects.requests.SignInBody
++import java.util.Base64
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.ExecutionException
++
++/**
++ * Serializes login, logout and token renewal for one API endpoint and token store.
++ *
++ * Use [authenticated] with a credentials provider and a single request ending in [PicaResult.getOrThrow].
++ * Concurrent callers share one sign-in. Only an explicit authorization failure can replay a request.
++ * Credentials are supplied on demand and are never written to [tokenStore]. Use [logout] before
++ * changing the endpoint or stored account, and route all manual sign-ins through [login].
++ */
++class PicaSession(
++    private val client: () -> PicaClient,
++    private val tokenStore: PicaTokenStore,
++) {
++    constructor(client: PicaClient, tokenStore: PicaTokenStore) : this({ client }, tokenStore)
++
++    private val lock = Any()
++    private var generation = 0L
++    private var pendingLogin: LoginFlight? = null
++    private var pinned: Snapshot? = null
++    private var tokenRevision = 0L
++
++    private class LoginAttempt(
++        val generation: Long,
++        val client: PicaClient,
++        val account: String,
++        val password: String,
++        val renewal: Boolean = false,
++    ) {
++        val endpoint = client.config.normalizedBaseUrl()
++    }
++
++    private class LoginFlight(val attempt: LoginAttempt) {
++        val completion = CompletableFuture<Unit>()
++    }
++
++    fun login(account: String, password: String, saveCredentials: () -> Unit) {
++        val flight = synchronized(lock) {
++            invalidatePendingLogin()
++            LoginFlight(LoginAttempt(++generation, client(), account, password)).also { pendingLogin = it }
++        }
++        completeLogin(flight, saveCredentials)
++    }
++
++    private fun completeLogin(flight: LoginFlight, saveCredentials: () -> Unit = {}) {
++        try {
++            val attempt = flight.attempt
++            // signIn does not publish a token. Neither network I/O nor waiting holds the lifecycle lock.
++            val result = attempt.client.signIn(SignInBody(attempt.account, attempt.password))
++            synchronized(lock) {
++                check(attempt.generation == generation && pendingLogin === flight) { "PicACG 登录会话已变更，请重试" }
++                check(attempt.client.config.normalizedBaseUrl() == attempt.endpoint) { "PicACG 站点已变更，请重试" }
++                val token = result.getOrThrow().token
++                tokenStore.saveToken(token)
++                if (!attempt.renewal) generation++
++                tokenRevision++
++                pinned = null
++                attempt.client.updateAuthorization(token)
++                saveCredentials()
++                pendingLogin = null
++                flight.completion.complete(Unit)
++            }
++        } catch (error: Throwable) {
++            synchronized(lock) {
++                if (pendingLogin === flight) pendingLogin = null
++                flight.completion.completeExceptionally(error)
++            }
++        }
++        awaitLogin(flight)
++    }
++
++    private fun awaitLogin(flight: LoginFlight) {
++        try {
++            flight.completion.get()
++        } catch (error: ExecutionException) {
++            throw error.cause ?: error
++        }
++    }
++
++    // Called only under lock; invalidate waiters immediately, without waiting for the old response.
++    private fun invalidatePendingLogin() {
++        pendingLogin?.completion?.completeExceptionally(IllegalStateException("PicACG 登录会话已变更，请重试"))
++        pendingLogin = null
++    }
++
++    fun logout(clearCredentials: () -> Unit) = synchronized(lock) {
++        generation++
++        invalidatePendingLogin()
++        pinned = null
++        tokenStore.saveToken(null)
++        client().updateAuthorization(null)
++        clearCredentials()
++    }
++
++    fun ensureLoggedIn(credentials: () -> Pair<String, String>?) {
++        val (flight, owner) = synchronized(lock) {
++            val current = client()
++            // A manual login also occupies this slot, so automatic callers cannot supersede it.
++            pendingLogin?.let { return@synchronized it to false }
++            if (!current.authorization.isNullOrBlank()) return
++            val token = tokenStore.loadToken()
++            if (!token.isNullOrBlank()) {
++                current.updateAuthorization(token)
++                return
++            }
++            val (account, password) = credentials()
++                ?: throw IllegalStateException("PicACG 需要登录后才能浏览。")
++            LoginFlight(LoginAttempt(++generation, current, account, password)).also { pendingLogin = it } to true
++        }
++        if (owner) completeLogin(flight) else awaitLogin(flight)
++    }
++
++    class Snapshot internal constructor(
++        val client: PicaClient,
++        internal val generation: Long,
++        internal val revision: Long,
++    )
++
++    fun snapshot(): Snapshot = synchronized(lock) {
++        val current = client()
++        val token = current.authorization
++        check(!token.isNullOrBlank()) { "PicACG 需要登录" }
++        // Pin the token as well as checking the generation: an account switch after
++        // the check must still never send a toggle authenticated as the new user.
++        val config = current.config.copy(authorization = token)
++        pinned?.takeIf { it.generation == generation && it.client.config == config }
++            ?: Snapshot(PicaClient(config), generation, tokenRevision).also { pinned = it }
++    }
++
++    fun checkCurrent(snapshot: Snapshot) = synchronized(lock) {
++        check(snapshot.generation == generation) { "PicACG 账号已变更，请重试" }
++    }
++
++    // A refresh changes the token revision, never the account generation. A delayed 401 can
++    // reuse a peer's new token but must never run its operation under a different account.
++    private fun renew(rejected: Snapshot, credentials: () -> Pair<String, String>?): Snapshot {
++        val (flight, owner) = synchronized(lock) {
++            checkCurrent(rejected)
++            if (tokenRevision != rejected.revision) return snapshot()
++            pendingLogin?.let { return@synchronized it to false }
++            val current = client()
++            check(current.config.baseUrl == rejected.client.config.baseUrl) { "PicACG 站点已变更，请重试" }
++            val (account, password) = credentials() ?: run {
++                logout {}
++                error("PicACG 登录已过期，请重新登录")
++            }
++            LoginFlight(LoginAttempt(generation, current, account, password, renewal = true))
++                .also { pendingLogin = it } to true
++        }
++        if (owner) completeLogin(flight) else awaitLogin(flight)
++        return synchronized(lock) {
++            checkCurrent(rejected)
++            snapshot()
++        }
++    }
++
++    @JvmOverloads
++    fun <T> authenticated(
++        credentials: () -> Pair<String, String>?,
++        expected: Snapshot? = null,
++        request: (PicaClient) -> T,
++    ): T {
++        if (expected == null) ensureLoggedIn(credentials)
++        val initial = synchronized(lock) {
++            expected?.let(::checkCurrent)
++            snapshot()
++        }
++        val now = System.currentTimeMillis() / 1000 + initial.client.serverTimeOffsetSeconds
++        val renewed = expiresSoon(initial.client.authorization, now) && credentials() != null
++        val active = if (renewed) renew(initial, credentials) else initial
++        val result = try {
++            request(active.client)
++        } catch (error: PicaException) {
++            if (renewed || !error.isUnauthorized()) throw error
++            request(renew(active, credentials).client)
++        }
++        checkCurrent(initial)
++        return result
++    }
++
++    private fun PicaException.isUnauthorized(): Boolean {
++        if (httpCode == 401) return true
++        if (httpCode !in 200..299) return false
++        // A gateway may wrap the real 401 in HTTP 200 and set a separate business error code.
++        return errorCode == "401" || errorCode == "1005" ||
++            runCatching {
++                JsonParser.parseString(rawBody.orEmpty()).asJsonObject["code"]?.asString == "401"
++            }
++                .getOrDefault(false)
++    }
++
++    // The JWT timestamp is only a scheduling hint. Opaque tokens rely on server rejection.
++    private fun expiresSoon(token: String?, now: Long): Boolean {
++        val parts = token?.split('.', limit = 4) ?: return false
++        if (parts.size != 3) return false
++        val expiry = runCatching {
++            val payload = Base64.getUrlDecoder().decode(parts[1]).decodeToString()
++            JsonParser.parseString(payload).asJsonObject["exp"]?.asString?.toLongOrNull()
++        }.getOrNull() ?: return false
++        return expiry <= now + 60
++    }
++}
 diff --git a/src/main/kotlin/com/picaapi/PicaTokenStore.kt b/src/main/kotlin/com/picaapi/PicaTokenStore.kt
 index 32679fc9b1902aae733c021cbd2cd1becc93c27b..5d460d6f4be0fee5ca3c62df7f3e6cfb607564f6 100644
 --- a/src/main/kotlin/com/picaapi/PicaTokenStore.kt
@@ -1537,6 +1751,90 @@ index 0000000000000000000000000000000000000000..1a12a17dab81bf7ff0623b9bec7b8172
 +                kotlin.system.exitProcess(1)
 +            }
 +            kotlin.system.exitProcess(0)
++        }
++    }
++}
+diff --git a/src/test/kotlin/com/picaapi/PicaSessionTest.kt b/src/test/kotlin/com/picaapi/PicaSessionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e99d29ee1b5d8941f1422172d7b36be53e053bf
+--- /dev/null
++++ b/src/test/kotlin/com/picaapi/PicaSessionTest.kt
+@@ -0,0 +1,78 @@
++package com.picaapi
++
++import mockwebserver3.MockResponse
++import mockwebserver3.MockWebServer
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertNull
++import org.junit.jupiter.api.Assertions.assertThrows
++import org.junit.jupiter.api.Test
++import java.util.Base64
++
++class PicaSessionTest {
++    private class Store(var token: String?) : PicaTokenStore {
++        override fun loadToken() = token
++        override fun saveToken(token: String?) {
++            this.token = token
++        }
++    }
++
++    private fun response(body: String, status: Int = 200) =
++        MockResponse.Builder().code(status).body(body).build()
++
++    @Test
++    fun `renew rejected bearer once and persist before retry`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(response("""{"code":401,"error":"expired"}"""))
++            server.enqueue(response("""{"data":{"token":"fresh"}}"""))
++            server.enqueue(response("""{"data":{"categories":[]}}"""))
++            val store = Store("old")
++            val client = PicaClient(PicaConfig(baseUrl = server.url("/").toString()))
++            PicaSession(client, store).authenticated({ "account" to "pw" }) {
++                it.getCategories().getOrThrow()
++            }
++            assertEquals("old", server.takeRequest().headers["authorization"])
++            val login = server.takeRequest()
++            assertEquals("/auth/sign-in", login.url.encodedPath)
++            assertNull(login.headers["authorization"])
++            assertEquals("fresh", server.takeRequest().headers["authorization"])
++            assertEquals("fresh", store.token)
++            assertEquals("fresh", client.authorization)
++        }
++    }
++
++    @Test
++    fun `expired JWT signs in before sending the request and never loops on denial`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(response("""{"data":{"token":"fresh"}}"""))
++            server.enqueue(response("""{"code":401}""", 401))
++            val payload = Base64.getUrlEncoder().withoutPadding().encodeToString("""{"exp":1}""".toByteArray())
++            val client = PicaClient(PicaConfig(baseUrl = server.url("/").toString()))
++            val session = PicaSession(client, Store("a.$payload.b"))
++            assertThrows(PicaException::class.java) {
++                session.authenticated({ "account" to "pw" }) { it.getCategories().getOrThrow() }
++            }
++            assertEquals(2, server.requestCount)
++            assertEquals("/auth/sign-in", server.takeRequest().url.encodedPath)
++            assertEquals("fresh", server.takeRequest().headers["authorization"])
++        }
++    }
++
++    @Test
++    fun `ordinary server failure does not duplicate a toggle`() {
++        MockWebServer().use { server ->
++            server.start()
++            server.enqueue(response("""{"code":503}""", 503))
++            val client = PicaClient(PicaConfig(baseUrl = server.url("/").toString()))
++            val store = Store("opaque")
++            assertThrows(PicaException::class.java) {
++                PicaSession(client, store).authenticated({ error("unexpected login") }) {
++                    it.likeComic("entry").getOrThrow()
++                }
++            }
++            assertEquals(1, server.requestCount)
++            assertEquals("opaque", store.token)
 +        }
 +    }
 +}

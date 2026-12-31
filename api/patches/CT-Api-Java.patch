@@ -534,7 +534,7 @@ index c1dec2a93c6acb0ec069cc9d231b316f1ba1e841..cc0bdff5e850fab8992057d7f3afa448
          if (saveMetadata) {
              val infoFile = File(targetDir, "info.txt")
 diff --git a/src/main/kotlin/com/ctapi/CTParser.kt b/src/main/kotlin/com/ctapi/CTParser.kt
-index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b9287425a36326 100644
+index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..10927335f09b7c655ed1bafdbf4b6e5f4dc3909b 100644
 --- a/src/main/kotlin/com/ctapi/CTParser.kt
 +++ b/src/main/kotlin/com/ctapi/CTParser.kt
 @@ -12,6 +12,7 @@ import com.google.gson.JsonParser
@@ -561,11 +561,12 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
              return CTPageList(
                  items = emptyList(),
                  currentPage = currentPage,
-@@ -58,12 +60,12 @@ internal object CTParser {
+@@ -58,23 +60,20 @@ internal object CTParser {
          val seenUrls = mutableSetOf<String>()
  
          for (box in targetElements) {
 -            val linkEl = box.selectFirst("h5 a, .post-title a") ?: box.selectFirst("a[href*='cosplaytele.com']")
++            if (isNoiseElement(box)) continue
 +            val linkEl = box.selectFirst("h5 a, .post-title a") ?: box.selectFirst("a[href]")
              if (linkEl == null) continue
  
@@ -576,24 +577,33 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
              if (!seenUrls.add(url)) continue
  
              val slug = extractSlug(url)
-@@ -74,7 +76,7 @@ internal object CTParser {
-                 val dataSrc = it.attr("data-src").trim()
-                 if (dataSrc.isNotEmpty()) dataSrc else it.attr("src").trim()
-             }?.takeIf { it.isNotEmpty() }
+ 
+             // 提取封面缩略图并规范化
+             val imgEl = box.selectFirst("img")
+-            val rawThumbUrl = imgEl?.let {
+-                val dataSrc = it.attr("data-src").trim()
+-                if (dataSrc.isNotEmpty()) dataSrc else it.attr("src").trim()
+-            }?.takeIf { it.isNotEmpty() }
 -            val thumbUrl = rawThumbUrl?.let { normalizeImageUrl(it) } ?: rawThumbUrl
-+            val thumbUrl = rawThumbUrl?.let { absoluteHttpUrl(document, it) }?.let { normalizeImageUrl(it) }
++            val thumbUrl = imgEl?.let { resolveImage(document, it) }?.let { normalizeImageUrl(it) }
  
              // 提取摘要
              val excerpt = box.selectFirst(".from_the_blog_excerpt, p")?.text()?.trim()
-@@ -101,6 +103,8 @@ internal object CTParser {
+@@ -101,8 +100,13 @@ internal object CTParser {
              )
          }
  
 +        require(posts.isNotEmpty()) { "Unrecognized post list response" }
 +
          // 解析分页
-         val hasNextPage = document.selectFirst(".next.page-number, a.next") != null
+-        val hasNextPage = document.selectFirst(".next.page-number, a.next") != null
++        val hasNextPage = document.select("a.next[href], a[rel=next][href]").any { link ->
++            !isNoiseElement(link) && link.attr("href").isNotBlank() &&
++                link.attr("href") != "#" && link.attr("abs:href").toHttpUrlOrNull()?.host in allowedHosts
++        }
          var maxPage: Int? = null
+ 
+         val pageNumberLinks = document.select(".page-numbers .page-number, a.page-number")
 @@ -134,11 +138,15 @@ internal object CTParser {
       */
      fun parsePostDetail(html: String, fallbackUrl: String): CTPostDetail {
@@ -611,7 +621,15 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
              ?.takeIf { it.isNotEmpty() } ?: fallbackUrl
          val slug = extractSlug(canonicalUrl)
  
-@@ -168,7 +176,7 @@ internal object CTParser {
+@@ -161,14 +169,11 @@ internal object CTParser {
+         // 备选提取：若无 background-image，仅在 article / header 内部查找 wp-post-image，严禁全局 selectFirst 误抓页脚推荐
+         if (coverUrl.isNullOrEmpty()) {
+             coverUrl = document.selectFirst("article .wp-post-image, .entry-header img, #content > .wp-post-image, .post-inner img.wp-post-image")
+-                ?.let {
+-                    val dataSrc = it.attr("data-src").trim()
+-                    if (dataSrc.isNotEmpty()) dataSrc else it.attr("src").trim()
+-                }?.takeIf { it.isNotEmpty() }
++                ?.let { resolveImage(document, it) }
          }
  
          // 规范化封面图链接（去除 -scaled_banner 等缩放裁剪后缀，还原原图）
@@ -620,7 +638,7 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
  
          // 发布与更新时间
          val publishedTime = document.selectFirst("time.entry-date, time.published")?.let {
-@@ -258,15 +266,15 @@ internal object CTParser {
+@@ -258,15 +263,15 @@ internal object CTParser {
  
          // 提取画廊图片
          val rawImages = mutableListOf<CTImage>()
@@ -632,15 +650,16 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
                  val img = fig.selectFirst("img")
 -                val rawFullUrl = a?.attr("href")?.trim()?.takeIf { isImageUrl(it) }
 -                    ?: img?.attr("src")?.trim()
-+                val rawFullUrl = a?.attr("href")?.trim()?.let { absoluteHttpUrl(document, it) }?.takeIf { isImageUrl(it) }
-+                    ?: img?.let { it.attr("data-src").ifEmpty { it.attr("src") } }?.let { absoluteHttpUrl(document, it) }
-                 val fullUrl = rawFullUrl?.let { normalizeImageUrl(it) } ?: rawFullUrl
+-                val fullUrl = rawFullUrl?.let { normalizeImageUrl(it) } ?: rawFullUrl
 -                val thumb = img?.attr("src")?.trim()
-+                val thumb = img?.let { it.attr("data-src").ifEmpty { it.attr("src") } }?.let { absoluteHttpUrl(document, it) }
++                val thumb = img?.let { resolveImage(document, it) }
++                val rawFullUrl = a?.attr("href")?.trim()?.let { absoluteHttpUrl(document, it) }?.takeIf { isImageUrl(it) }
++                    ?: thumb
++                val fullUrl = rawFullUrl?.let { normalizeImageUrl(it) }
                  val caption = fig.selectFirst(".gallery-caption")?.text()?.trim()
                  val width = img?.attr("width")?.toIntOrNull()
                  val height = img?.attr("height")?.toIntOrNull()
-@@ -286,9 +294,9 @@ internal object CTParser {
+@@ -286,9 +291,9 @@ internal object CTParser {
              }
          } else {
              // 兼容普通相册形式（严格限定在 article / .entry-content 内，严禁抓取外部推荐）
@@ -648,12 +667,12 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
 -                val rawSrc = img.attr("data-src").ifEmpty { img.attr("src") }.trim()
 -                if (rawSrc.isNotEmpty() && isImageUrl(rawSrc)) {
 +            content.select("img").filterNot { isNoiseElement(it) }.forEachIndexed { index, img ->
-+                val rawSrc = absoluteHttpUrl(document, img.attr("data-src").ifEmpty { img.attr("src") }.trim())
++                val rawSrc = resolveImage(document, img)
 +                if (rawSrc != null && isImageUrl(rawSrc)) {
                      val fullUrl = normalizeImageUrl(rawSrc)
                      rawImages.add(
                          CTImage(
-@@ -342,6 +350,10 @@ internal object CTParser {
+@@ -342,6 +347,10 @@ internal object CTParser {
              images.size
          }
  
@@ -664,7 +683,7 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
          return CTPostDetail(
              id = postId,
              title = title,
-@@ -375,34 +387,35 @@ internal object CTParser {
+@@ -375,34 +384,35 @@ internal object CTParser {
       */
      fun parsePopularPosts(json: String, page: Int = 1, limit: Int = 20): CTPageList<CTPost> {
          val root = JsonParser.parseString(json)
@@ -710,7 +729,7 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
                  }
              }
  
-@@ -434,27 +447,29 @@ internal object CTParser {
+@@ -434,27 +444,29 @@ internal object CTParser {
      /**
       * 解析 explore-categories 页面提取所有分类与标签。
       */
@@ -750,7 +769,7 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
          val lastSlash = clean.lastIndexOf('/')
          return if (lastSlash >= 0) clean.substring(lastSlash + 1) else clean
      }
-@@ -512,7 +527,10 @@ internal object CTParser {
+@@ -512,7 +524,10 @@ internal object CTParser {
              p.hasClass("flickity-viewport") ||
              p.hasClass("flickity-slider") ||
              p.hasClass("crp_related") ||
@@ -761,10 +780,32 @@ index 7d8307604e9afff7fb9c6166a0ea1f60fdad18c0..54cb7677b6af312d03c51b9441b92874
              p.id().startsWith("row-slider")
          }
      }
-@@ -537,8 +555,12 @@ internal object CTParser {
+@@ -537,8 +552,34 @@ internal object CTParser {
                  clean.endsWith(".webp") || clean.endsWith(".gif") || clean.endsWith(".avif")
      }
  
++    // Lazy loaders often leave a data URI or a blank GIF in src until the page is scrolled.
++    private fun resolveImage(document: Document, image: Element): String? {
++        fun resolve(value: String): String? = absoluteHttpUrl(document, value.trim())
++            ?.takeIf { isImageUrl(it) }
++            ?.takeUnless { it.substringBefore('?').substringAfterLast('/').lowercase() in PLACEHOLDER_NAMES }
++
++        for (key in listOf("data-src", "data-lazy-src", "data-original")) {
++            resolve(image.attr(key))?.let { return it }
++        }
++        for (key in listOf("data-srcset", "data-lazy-srcset", "srcset")) {
++            image.attr(key).split(',').mapNotNull { item ->
++                val entry = item.trim()
++                resolve(entry.substringBefore(' '))?.let {
++                    it to (entry.substringAfterLast(' ').dropLast(1).toDoubleOrNull() ?: 1.0)
++                }
++            }.maxByOrNull { it.second }?.let { return it.first }
++        }
++        return resolve(image.attr("src"))
++    }
++
++    private val PLACEHOLDER_NAMES = setOf("blank.gif", "spacer.gif", "transparent.gif", "placeholder.gif")
++
 +    private fun absoluteHttpUrl(document: Document, value: String): String? {
 +        if (value.isBlank()) return null
 +        return document.baseUri().toHttpUrlOrNull()?.resolve(value)?.toString()
@@ -961,10 +1002,10 @@ index 0000000000000000000000000000000000000000..92289e6f4d4f02b429c33946f981dba5
 +}
 diff --git a/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt b/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..39e95131eed03caad2176a04bb3741614fa80c86
+index 0000000000000000000000000000000000000000..f99d739ada14f1c8d6b35e5cbdc9c5d0b91528e1
 --- /dev/null
 +++ b/src/test/kotlin/com/ctapi/CTOfflineRegressionTest.kt
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,39 @@
 +package com.ctapi
 +
 +import org.junit.jupiter.api.Test
@@ -973,6 +1014,35 @@ index 0000000000000000000000000000000000000000..39e95131eed03caad2176a04bb374161
 +    @Test
 +    fun auditRegressions() {
 +        CTOfflineRegression.main(emptyArray())
++    }
++
++    @Test
++    fun lazyGallerySkipsPlaceholdersAndUsesLargestSource() {
++        val detail = CTParser.parsePostDetail(
++            """
++            <article><h1 class='entry-title'>Title</h1><div class='entry-content'>
++                <figure class='gallery-item'><img src='/blank.gif' data-lazy-src='/photos/one.webp'></figure>
++                <figure class='gallery-item'><img src='/spacer.gif' data-srcset='/small.jpg 200w, /full.jpg 1400w'></figure>
++                <figure class='gallery-item'><img src='/blank.gif'></figure>
++            </div></article>
++            """, "https://example.test/item/",
++        )
++        check(detail.images.map { it.url } == listOf("https://example.test/photos/one.webp", "https://example.test/full.jpg"))
++    }
++
++    @Test
++    fun nestedSliderAndItsNextLinkAreNotPostsOrPagination() {
++        val page = CTParser.parsePostList(
++            """
++            <div id='post-list'>
++              <div class='post-item'><h5><a href='/item/'>One</a></h5><img data-original='/one.webp'></div>
++              <div class='slider'><div class='post-item'><h5><a href='/noise/'>Other</a></h5></div>
++                <a class='next' href='/slide/'>Next</a></div>
++            </div>
++            """, 1, "https://example.test/",
++        )
++        check(page.items.single().thumbnailUrl == "https://example.test/one.webp")
++        check(!page.hasNextPage)
 +    }
 +}
 diff --git a/src/test/kotlin/com/ctapi/CTRepairRegression.kt b/src/test/kotlin/com/ctapi/CTRepairRegression.kt

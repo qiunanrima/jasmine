@@ -9,9 +9,9 @@
         "src",
         "tests"
       ],
-      "tree": "58255ecdc35fa0130c9abdc3062891e0d62d4c8d",
+      "tree": "8aee7995ecf2ff10d4768be31cf86f4dcfef4b22",
       "patch": "PicACG-Api-Java.patch",
-      "sha256": "f003b72ec594960e4bbdb3e3abef716318089c9c509ddb45c80cb56483054776"
+      "sha256": "34bfe8a32084353d674630b3095e32e312560039d9f219e301e43d000f1af5b1"
     },
     {
       "name": "JMComic-Api-Java",
@@ -36,9 +36,9 @@
         "src",
         "tests"
       ],
-      "tree": "96b76cada1abe8e88e9cbb1371b52f1ce5559b7c",
+      "tree": "cecc6f3ab0f3c509a8251a822ec4df0f99f29864",
       "patch": "CT-Api-Java.patch",
-      "sha256": "f6591a10026754c475c5d077f19022176f7d82ff298507dded9120ee8e8e4083"
+      "sha256": "cb1342f79cd914b92692a2672880c64bffb5d2dd6927d3f3ca0dc8189d9de485"
     },
     {
       "name": "Ehentai-api-Java",
@@ -50,9 +50,9 @@
         "index.py",
         "requirements.txt"
       ],
-      "tree": "83e0b3d12d577e7f1f953f406f72865911807035",
+      "tree": "1bfa05fe0b1d0ab0255a9bc95dba7cf4c8992913",
       "patch": "Ehentai-api-Java.patch",
-      "sha256": "118c01d9bf3328e5fe2ee42c5fb89c3804ed025265156a7c405ec79b7cfc1a59"
+      "sha256": "a4e3152d578e032fe380d4cbbe17cdde00b48f2a22acc33e93cc96f53c1785b2"
     }
   ]
 }
