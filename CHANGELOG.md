@@ -70,7 +70,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - Remove the "Refresh library covers" advanced setting, since a library update with "Automatically refresh metadata" turned on does the same ([@AntsyLich](https://github.com/AntsyLich))
 
 ### Fixed
-- Restore JMComic browsing and reading when an old server stops working.
+- Fix JMComic failing to start in release builds and when an old server stops working.
 - Show JMComic and PicACG on the Browse screen even when the device language is not Chinese.
 - Fix a rare startup crash when PicACG checks connection speeds.
 - Keep PicACG signed in when a session expires if the account details are saved.

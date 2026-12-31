@@ -1417,6 +1417,44 @@ index f8b1c95271b99e160ad686ddacd6e59cd0a34d0f..5369de54918822b0c7323ee6d2403c27
      private boolean isTransientMysqlFailure(Response response) throws IOException {
          // peekBody 只读取响应体副本，不影响上层随后读取完整响应。
          return response.isSuccessful()
+diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/CommonResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/CommonResponse.java
+index 5600d96c78bf620e02b58e5186cb3d55eca2e0b8..2617a302147c8495acf47dc4bd8d12a5f0efc5d6 100644
+--- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/CommonResponse.java
++++ b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/CommonResponse.java
+@@ -10,6 +10,7 @@ import okhttp3.ResponseBody;
+ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
++import java.lang.reflect.Type;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Collections;
+ import java.util.List;
+@@ -23,6 +24,8 @@ import java.util.zip.GZIPInputStream;
+  * @Date: 2025/10/30
+  */
+ public class CommonResponse {
++    // R8 can erase the generic superclass of an anonymous TypeToken in Android releases.
++    private static final Type RESPONSE_MAP = TypeToken.getParameterized(Map.class, String.class, Object.class).getType();
+ 
+     // 原始OkHttp Response对象
+     protected final Response rawResponse;
+@@ -207,14 +210,11 @@ public class CommonResponse {
+         if (text == null || text.isEmpty()) {
+             return Collections.emptyMap();
+         }
+-        Map<String, Object> json;
+         try {
+-            json = JsonUtils.getGson().fromJson(text, new TypeToken<Map<String, Object>>() {
+-            }.getType());
++            return JsonUtils.getGson().fromJson(text, RESPONSE_MAP);
+         } catch (JsonSyntaxException e) {
+-            throw new JsonSyntaxException(text, e);
++            throw new JsonSyntaxException("Invalid JMComic JSON response", e);
+         }
+-        return json;
+     }
+ 
+     /**
 diff --git a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java b/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
 index 047f9e80aa95fda503ce711e4524e5a1e82e693d..687f62771a8177491497565e6f09d1c9249660d3 100644
 --- a/jmcomic-core/src/main/java/io/github/jukomu/jmcomic/core/net/model/JmApiResponse.java
@@ -1846,12 +1884,13 @@ index 0000000000000000000000000000000000000000..5b0a628ff079100664cc3e9c8d04c14d
 +}
 diff --git a/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2fe64e61c8d047175d4b3c937fd0337878751059
+index 0000000000000000000000000000000000000000..720460fbc2e9f569c4c785243b0e30d0b67ef568
 --- /dev/null
 +++ b/jmcomic-core/src/test/java/io/github/jukomu/jmcomic/core/ApiResponseRegressionTest.java
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,100 @@
 +package io.github.jukomu.jmcomic.core;
 +
++import com.google.gson.JsonSyntaxException;
 +import io.github.jukomu.jmcomic.api.exception.ResourceNotFoundException;
 +import io.github.jukomu.jmcomic.api.exception.ResponseException;
 +import io.github.jukomu.jmcomic.core.constant.JmConstants;
@@ -1864,6 +1903,8 @@ index 0000000000000000000000000000000000000000..2fe64e61c8d047175d4b3c937fd03378
 +import javax.crypto.spec.SecretKeySpec;
 +import java.nio.charset.StandardCharsets;
 +import java.util.Base64;
++import java.util.List;
++import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
@@ -1892,6 +1933,23 @@ index 0000000000000000000000000000000000000000..2fe64e61c8d047175d4b3c937fd03378
 +
 +    private static JmApiResponse response(int status, String content) {
 +        return new JmApiResponse(raw(new Request.Builder().url("https://example.test/album").build(), status, content), "123");
++    }
++
++    @Test
++    void settingsEnvelopePreservesNumbersNestedMapsAndLists() {
++        JmApiResponse result = response(200, "{\"code\":200,\"data\":{\"hosts\":[\"cdn.test\"],\"enabled\":true}}");
++        Map<String, Object> json = result.getJson();
++        assertEquals(200, ((Number) json.get("code")).intValue());
++        assertEquals(Map.of("hosts", List.of("cdn.test"), "enabled", true), json.get("data"));
++        assertEquals(json, result.getJson());
++        assertTrue(response(200, "").getJson().isEmpty());
++    }
++
++    @Test
++    void malformedJsonDoesNotExposeTheResponseBody() {
++        String body = "{\"private\":\"sensitive\",\"code\":";
++        JsonSyntaxException error = assertThrows(JsonSyntaxException.class, () -> response(200, body).getMap());
++        assertFalse(error.getMessage().contains("sensitive"));
 +    }
 +
 +    @Test
