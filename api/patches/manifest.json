@@ -9,9 +9,9 @@
         "src",
         "tests"
       ],
-      "tree": "8aee7995ecf2ff10d4768be31cf86f4dcfef4b22",
+      "tree": "c944d1be48c80d83775b363b5fbacb8075cdfe9c",
       "patch": "PicACG-Api-Java.patch",
-      "sha256": "34bfe8a32084353d674630b3095e32e312560039d9f219e301e43d000f1af5b1"
+      "sha256": "60782d7f2edd531a57a265b7fb47b6a25f0c309ba2203942dfacc843deeb71b2"
     },
     {
       "name": "JMComic-Api-Java",

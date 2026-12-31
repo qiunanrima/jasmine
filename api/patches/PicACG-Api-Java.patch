@@ -312,7 +312,7 @@ index d683f348de2a55f63b6ef5870a298ceba05e7cce..82f4c0eb33aed8b2fa23d4fbae8ae7c6
      fun register(body: RegisterBody): CompletableFuture<PicaResult<RegisterResponse>> =
          client.callRawAsync("POST", "auth/register", RegisterResponse::class.java, body = body, authorized = false)
 diff --git a/src/main/kotlin/com/picaapi/PicaClient.kt b/src/main/kotlin/com/picaapi/PicaClient.kt
-index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71388f5a62 100644
+index f9f254a83684c941a84b728e846e23d90e675ee0..4d1e8c445e6693f71395054982accfa51dadd610 100644
 --- a/src/main/kotlin/com/picaapi/PicaClient.kt
 +++ b/src/main/kotlin/com/picaapi/PicaClient.kt
 @@ -4,6 +4,7 @@ import com.google.gson.Gson
@@ -592,7 +592,8 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
 +    }
 +
 +    private fun <T> execute(call: Call, type: Type, envelope: Boolean): PicaResult<T> {
-+        return try {
+         return try {
+-            call.execute().use { response ->
 +            parseResponse(call.execute(), type, envelope)
 +        } catch (t: Exception) {
 +            PicaResult.Failure(httpCode = null, message = "Request failed before response", cause = t)
@@ -601,8 +602,7 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
 +
 +    @Suppress("UNCHECKED_CAST")
 +    private fun <T> parseResponse(response: okhttp3.Response, type: Type, envelope: Boolean): PicaResult<T> {
-         return try {
--            call.execute().use { response ->
++        return try {
 +            response.use {
                  val text = response.body?.string()
                  if (!response.isSuccessful) return failure(response.code, text)
@@ -724,7 +724,19 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
              }
          })
          return future
-@@ -418,11 +419,50 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+@@ -413,16 +414,60 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+     // region 登录鉴权 / auth ------------------------------------------------------------------------
+ 
+     /** `POST auth/sign-in` — 用账号密码换取令牌。 / exchange credentials for a bearer token. */
+-    fun signIn(body: SignInBody): PicaResult<SignInResponse> =
+-        callData("POST", "auth/sign-in", SignInResponse::class.java, body = body, authorized = false)
++    fun signIn(body: SignInBody): PicaResult<SignInResponse> = prepareSignIn(body).invoke()
++
++    // Bind the credentials to this transport and endpoint before the session lock is released.
++    internal fun prepareSignIn(body: SignInBody): () -> PicaResult<SignInResponse> {
++        val call = newCall("POST", "auth/sign-in", body, emptyMap(), authorized = false)
++        return { executeData(call, SignInResponse::class.java) }
++    }
  
      /** 登录成功时自动保存令牌，之后无需手动调用 [updateAuthorization]。 / Signs in and stores the token automatically. */
      fun login(email: String, password: String): PicaResult<SignInResponse> {
@@ -733,8 +745,8 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
 -        if (result is PicaResult.Success) updateAuthorization(result.data.token)
 -        return result
 +        return completeLogin(generation, result)
-     }
- 
++    }
++
 +    internal fun beginLogin(): Long = synchronized(sessionLock) { ++sessionGeneration }
 +
 +    internal fun commitAuthorization(token: String?, persist: () -> Unit) = synchronized(sessionLock) {
@@ -742,8 +754,8 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
 +        sessionGeneration++
 +        persist()
 +        authorization = token
-+    }
-+
+     }
+ 
 +    internal fun completeLogin(
 +        generation: Long,
 +        result: PicaResult<SignInResponse>,
@@ -777,7 +789,7 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
      /** `POST auth/register` — 注册新账号。 / create a new account. */
      fun register(body: RegisterBody): PicaResult<RegisterResponse> =
          callRaw("POST", "auth/register", RegisterResponse::class.java, body = body, authorized = false)
-@@ -631,6 +671,47 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+@@ -631,6 +676,47 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
              query = mapOf("page" to page),
          )
  
@@ -825,7 +837,7 @@ index f9f254a83684c941a84b728e846e23d90e675ee0..97bf1d83eba95566ee0556046b91ea71
      /** `GET comics/{comicId}/order/{order}/pages?page=` — 按章节序号取页。 / pages by episode order. */
      @JvmOverloads
      fun getComicPagesByOrder(
-@@ -662,13 +743,28 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
+@@ -662,13 +748,28 @@ class PicaClient @JvmOverloads constructor(config: PicaConfig = PicaConfig()) {
      fun getAllComicPagesByOrder(comicId: String, order: Int): PicaResult<List<ComicPageObject>> {
          val allPages = mutableListOf<ComicPageObject>()
          var currentPage = 1
@@ -938,10 +950,10 @@ index 74b7b71976e3ac52954dc1236d900566fb47a9df..b9ef6fabab5f0e0597853ec4359fca4d
          fun toException(): PicaException = PicaException(
 diff --git a/src/main/kotlin/com/picaapi/PicaSession.kt b/src/main/kotlin/com/picaapi/PicaSession.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa24208b5b80f7
+index 0000000000000000000000000000000000000000..5a9cf493aea18269cdf4434631ad4dddb4cfa9b1
 --- /dev/null
 +++ b/src/main/kotlin/com/picaapi/PicaSession.kt
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,227 @@
 +package com.picaapi
 +
 +import com.google.gson.JsonParser
@@ -955,8 +967,8 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 + *
 + * Use [authenticated] with a credentials provider and a single request ending in [PicaResult.getOrThrow].
 + * Concurrent callers share one sign-in. Only an explicit authorization failure can replay a request.
-+ * Credentials are supplied on demand and are never written to [tokenStore]. Use [logout] before
-+ * changing the endpoint or stored account, and route all manual sign-ins through [login].
++ * Credentials are supplied on demand and are never written to [tokenStore]. Route configuration
++ * changes through [updateConfig], manual sign-ins through [login] and sign-outs through [logout].
 + */
 +class PicaSession(
 +    private val client: () -> PicaClient,
@@ -973,11 +985,12 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 +    private class LoginAttempt(
 +        val generation: Long,
 +        val client: PicaClient,
-+        val account: String,
-+        val password: String,
++        account: String,
++        password: String,
 +        val renewal: Boolean = false,
 +    ) {
 +        val endpoint = client.config.normalizedBaseUrl()
++        val signIn = client.prepareSignIn(SignInBody(account, password))
 +    }
 +
 +    private class LoginFlight(val attempt: LoginAttempt) {
@@ -996,7 +1009,7 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 +        try {
 +            val attempt = flight.attempt
 +            // signIn does not publish a token. Neither network I/O nor waiting holds the lifecycle lock.
-+            val result = attempt.client.signIn(SignInBody(attempt.account, attempt.password))
++            val result = attempt.signIn()
 +            synchronized(lock) {
 +                check(attempt.generation == generation && pendingLogin === flight) { "PicACG 登录会话已变更，请重试" }
 +                check(attempt.client.config.normalizedBaseUrl() == attempt.endpoint) { "PicACG 站点已变更，请重试" }
@@ -1042,6 +1055,24 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 +        clearCredentials()
 +    }
 +
++    /** Apply partial changes to the latest configuration, even while a channel probe is running. */
++    fun updateConfig(clearCredentials: () -> Unit, change: (PicaConfig) -> PicaConfig) = synchronized(lock) {
++        val active = client()
++        val previous = active.config
++        val updated = change(previous)
++        if (updated == previous) return@synchronized
++        val endpoint = updated.normalizedBaseUrl()
++        if (endpoint != runCatching { previous.normalizedBaseUrl() }.getOrNull()) logout(clearCredentials)
++        active.updateConfig(updated.copy(authorization = null))
++        pinned = null
++    }
++
++    /** Capture the endpoint and its token together for a channel probe. */
++    fun requestConfig(): PicaConfig = synchronized(lock) {
++        val current = client()
++        current.config.copy(authorization = current.authorization)
++    }
++
 +    fun ensureLoggedIn(credentials: () -> Pair<String, String>?) {
 +        val (flight, owner) = synchronized(lock) {
 +            val current = client()
@@ -1067,12 +1098,10 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 +    )
 +
 +    fun snapshot(): Snapshot = synchronized(lock) {
-+        val current = client()
-+        val token = current.authorization
-+        check(!token.isNullOrBlank()) { "PicACG 需要登录" }
++        val config = requestConfig()
++        check(!config.authorization.isNullOrBlank()) { "PicACG 需要登录" }
 +        // Pin the token as well as checking the generation: an account switch after
 +        // the check must still never send a toggle authenticated as the new user.
-+        val config = current.config.copy(authorization = token)
 +        pinned?.takeIf { it.generation == generation && it.client.config == config }
 +            ?: Snapshot(PicaClient(config), generation, tokenRevision).also { pinned = it }
 +    }
@@ -1089,7 +1118,9 @@ index 0000000000000000000000000000000000000000..e084381562e5fd85400b440cc5aa2420
 +            if (tokenRevision != rejected.revision) return snapshot()
 +            pendingLogin?.let { return@synchronized it to false }
 +            val current = client()
-+            check(current.config.baseUrl == rejected.client.config.baseUrl) { "PicACG 站点已变更，请重试" }
++            check(current.config.normalizedBaseUrl() == rejected.client.config.normalizedBaseUrl()) {
++                "PicACG 站点已变更，请重试"
++            }
 +            val (account, password) = credentials() ?: run {
 +                logout {}
 +                error("PicACG 登录已过期，请重新登录")
@@ -1754,14 +1785,59 @@ index 0000000000000000000000000000000000000000..1a12a17dab81bf7ff0623b9bec7b8172
 +        }
 +    }
 +}
+diff --git a/src/test/kotlin/com/picaapi/PicaClientTest.kt b/src/test/kotlin/com/picaapi/PicaClientTest.kt
+index 6a436dbeb3b202a763bc21f8024ffa1ffad0c01a..e82d4b3602904bb9f96c40f161ed421d86799f38 100644
+--- a/src/test/kotlin/com/picaapi/PicaClientTest.kt
++++ b/src/test/kotlin/com/picaapi/PicaClientTest.kt
+@@ -10,6 +10,9 @@ import org.junit.jupiter.api.AfterEach
+ import org.junit.jupiter.api.Assertions.*
+ import org.junit.jupiter.api.BeforeEach
+ import org.junit.jupiter.api.Test
++import java.io.File
++import java.nio.file.DirectoryNotEmptyException
++import java.nio.file.Files
+ 
+ class PicaClientTest {
+ 
+@@ -224,6 +227,7 @@ class PicaClientTest {
+         // Verify no leftover .tmp files
+         val tmpFiles = tempDir.listFiles { _, name -> name.endsWith(".tmp") }
+         assertTrue(tmpFiles.isNullOrEmpty())
++        cleanupWindowsImages(tempDir, target)
+     }
+ 
+     @Test
+@@ -280,5 +284,21 @@ class PicaClientTest {
+         val extRes = pageObj.download(extTarget, client)
+         assertTrue(extRes.isSuccess)
+         assertTrue(extTarget.exists())
++        cleanupWindowsImages(tempDir, targetFile, extTarget)
++    }
++
++    private fun cleanupWindowsImages(directory: File, vararg images: File) {
++        if (File.separatorChar != '\\') return
++        // Windows can keep a just-deleted image pending briefly during JUnit's directory cleanup.
++        images.forEach { Files.delete(it.toPath()) }
++        repeat(6) { attempt ->
++            try {
++                Files.deleteIfExists(directory.toPath())
++                return
++            } catch (e: DirectoryNotEmptyException) {
++                if (attempt == 5) throw e
++                Thread.sleep(10L shl attempt)
++            }
++        }
+     }
+ }
 diff --git a/src/test/kotlin/com/picaapi/PicaSessionTest.kt b/src/test/kotlin/com/picaapi/PicaSessionTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..7e99d29ee1b5d8941f1422172d7b36be53e053bf
+index 0000000000000000000000000000000000000000..f3c45cb1531f69903a87dd234acfddd84c95790a
 --- /dev/null
 +++ b/src/test/kotlin/com/picaapi/PicaSessionTest.kt
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,186 @@
 +package com.picaapi
 +
++import com.picacomic.fregata.objects.requests.SignInBody
 +import mockwebserver3.MockResponse
 +import mockwebserver3.MockWebServer
 +import org.junit.jupiter.api.Assertions.assertEquals
@@ -1769,6 +1845,9 @@ index 0000000000000000000000000000000000000000..7e99d29ee1b5d8941f1422172d7b36be
 +import org.junit.jupiter.api.Assertions.assertThrows
 +import org.junit.jupiter.api.Test
 +import java.util.Base64
++import java.util.concurrent.CompletableFuture
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
 +
 +class PicaSessionTest {
 +    private class Store(var token: String?) : PicaTokenStore {
@@ -1836,6 +1915,110 @@ index 0000000000000000000000000000000000000000..7e99d29ee1b5d8941f1422172d7b36be
 +            assertEquals(1, server.requestCount)
 +            assertEquals("opaque", store.token)
 +        }
++    }
++
++    @Test
++    fun `delayed login uses the original transport even after changing servers`() {
++        MockWebServer().use { first ->
++            MockWebServer().use { second ->
++                first.start()
++                second.start()
++                first.enqueue(response("""{"data":{"token":"first"}}"""))
++                second.enqueue(response("""{"data":{"token":"second"}}"""))
++                val client = PicaClient(PicaConfig(baseUrl = first.url("/").toString()))
++                val execute = client.prepareSignIn(SignInBody("fixture", "pw"))
++                client.updateConfig(client.config.copy(baseUrl = second.url("/").toString()))
++                assertEquals("first", execute().getOrThrow().token)
++                assertEquals(1, first.requestCount)
++                assertEquals(0, second.requestCount)
++                assertNull(client.authorization)
++            }
++        }
++    }
++
++    @Test
++    fun `late login cannot restore a session after the endpoint changes`() {
++        MockWebServer().use { server ->
++            server.start()
++            val store = Store("old")
++            val client = PicaClient(PicaConfig(baseUrl = server.url("/").toString(), authorization = "old"))
++            val session = PicaSession(client, store)
++            var saved = true
++            val login = CompletableFuture.supplyAsync {
++                runCatching { session.login("fixture", "pw") { saved = true } }
++            }
++            try {
++                checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
++                session.updateConfig({ saved = false }) { it.copy(baseUrl = "https://second.invalid/") }
++            } finally {
++                server.enqueue(response("""{"data":{"token":"late"}}"""))
++            }
++            check(login.get(5, TimeUnit.SECONDS).exceptionOrNull() is IllegalStateException)
++            check(!saved)
++            assertNull(store.token)
++            assertNull(client.authorization)
++            assertNull(session.requestConfig().authorization)
++        }
++    }
++
++    @Test
++    fun `a competing channel update cannot restore an old endpoint or mix probe credentials`() {
++        val store = Store("old")
++        val client = PicaClient(PicaConfig(baseUrl = "https://first.invalid/", authorization = "old"))
++        val session = PicaSession(client, store)
++        val oldProbe = session.requestConfig()
++        val oldSession = session.snapshot()
++        val entered = CountDownLatch(1)
++        val release = CountDownLatch(1)
++        val switchStarted = CountDownLatch(1)
++        var cleared = 0
++        val channel = CompletableFuture.runAsync {
++            session.updateConfig({ error("channel switch must not log out") }) {
++                entered.countDown()
++                check(release.await(5, TimeUnit.SECONDS))
++                it.copy(appChannel = 3)
++            }
++        }
++        check(entered.await(5, TimeUnit.SECONDS))
++        val switch = CompletableFuture.runAsync {
++            switchStarted.countDown()
++            session.updateConfig({ cleared++ }) { it.copy(baseUrl = "https://second.invalid/api") }
++        }
++        try {
++            check(switchStarted.await(5, TimeUnit.SECONDS))
++        } finally {
++            release.countDown()
++        }
++        channel.get(5, TimeUnit.SECONDS)
++        switch.get(5, TimeUnit.SECONDS)
++        val newProbe = session.requestConfig()
++        assertEquals(1, cleared)
++        assertEquals("old", oldProbe.authorization)
++        assertEquals("https://first.invalid/", oldProbe.normalizedBaseUrl())
++        assertEquals("https://second.invalid/api/", newProbe.normalizedBaseUrl())
++        assertEquals(3, newProbe.appChannel)
++        assertNull(newProbe.authorization)
++        assertNull(store.token)
++        assertThrows(IllegalStateException::class.java) { session.checkCurrent(oldSession) }
++    }
++
++    @Test
++    fun `equivalent and invalid endpoints preserve the existing account`() {
++        val store = Store("old")
++        val client = PicaClient(PicaConfig(baseUrl = "https://first.invalid/api/", authorization = "old"))
++        val session = PicaSession(client, store)
++        val snapshot = session.snapshot()
++        val noLogout: () -> Unit = { error("unexpected logout") }
++        session.updateConfig(noLogout) { it.copy(baseUrl = "https://first.invalid/api") }
++        session.updateConfig(noLogout) { it.copy(appChannel = 2) }
++        assertThrows(IllegalArgumentException::class.java) {
++            session.updateConfig(noLogout) { it.copy(baseUrl = "https://fixture@invalid/") }
++        }
++        session.checkCurrent(snapshot)
++        assertEquals("old", store.token)
++        assertEquals("old", session.requestConfig().authorization)
++        assertEquals("https://first.invalid/api/", session.requestConfig().normalizedBaseUrl())
++        assertEquals(2, session.requestConfig().appChannel)
 +    }
 +}
 diff --git a/tests/OfflineKotlinLauncher.java b/tests/OfflineKotlinLauncher.java

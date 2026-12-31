@@ -72,6 +72,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 ### Fixed
 - Restore JMComic browsing and reading when an old server stops working.
 - Keep PicACG signed in when a session expires if the account details are saved.
+- Keep PicACG sign-in details on the selected server when automatic channel checks run.
 - Load 4KHD images from the original site when the image proxy limits requests.
 - Fix missing CosplayTele images, repeated E-Hentai search results and intermittent cover loading failures.
 - Fix extension settings showing duplicate entries after the app is restored from the background ([@AntsyLich](https://github.com/AntsyLich))

@@ -106,10 +106,7 @@ class PicacgSource(
     }
 
     private fun applyChannel(channel: Int) {
-        val current = picaClient.config
-        if (current.appChannel != channel) {
-            picaClient.updateConfig(current.copy(appChannel = channel))
-        }
+        session.updateConfig(::clearPassword) { it.copy(appChannel = channel) }
     }
 
     private suspend fun initChannelOnStartup() {
@@ -150,7 +147,8 @@ class PicacgSource(
                 hmacKey = PicaConfig.DEFAULT_HMAC_KEY,
             )
 
-            val targetUrl = baseUrl.trimEnd('/') + "/" + path
+            val config = session.requestConfig()
+            val targetUrl = config.normalizedBaseUrl() + path
             val requestBuilder = Request.Builder()
                 .url(targetUrl)
                 .header("api-key", PicaConfig.DEFAULT_API_KEY)
@@ -166,7 +164,7 @@ class PicacgSource(
                 .header("app-build-version", PicaConfig.DEFAULT_APP_BUILD_VERSION)
                 .header("User-Agent", PicaConfig.DEFAULT_USER_AGENT)
 
-            val token = tokenStore.loadToken()
+            val token = config.authorization
             if (!token.isNullOrBlank()) {
                 requestBuilder.header("authorization", token)
             }
@@ -261,9 +259,11 @@ class PicacgSource(
     }
 
     override fun logout() {
-        session.logout {
-            getSourcePreferences().edit { remove(PREF_KEY_PASSWORD) }
-        }
+        session.logout(::clearPassword)
+    }
+
+    private fun clearPassword() {
+        getSourcePreferences().edit { remove(PREF_KEY_PASSWORD) }
     }
 
     override val client: OkHttpClient get() = picaClient.rawHttpClient
@@ -673,7 +673,7 @@ class PicacgSource(
             setDefaultValue(PicaImageQuality.HIGH)
             summary = "%s"
             setOnPreferenceChangeListener { _, newValue ->
-                picaClient.updateConfig(picaClient.config.copy(imageQuality = newValue.toString()))
+                session.updateConfig(::clearPassword) { it.copy(imageQuality = newValue.toString()) }
                 true
             }
         }
@@ -684,15 +684,9 @@ class PicacgSource(
             summary = "%s"
             dialogTitle = "输入 API 根地址"
             setOnPreferenceChangeListener { _, newValue ->
-                val updated = picaClient.config.copy(baseUrl = newValue.toString().trim())
-                val endpoint = runCatching { updated.normalizedBaseUrl() }.getOrNull()
-                    ?: return@setOnPreferenceChangeListener false
-                if (endpoint != picaClient.config.normalizedBaseUrl()) {
-                    // Neither a saved password nor a bearer token belongs on a different API endpoint.
-                    logout()
-                    picaClient.updateConfig(updated)
-                }
-                true
+                runCatching {
+                    session.updateConfig(::clearPassword) { it.copy(baseUrl = newValue.toString().trim()) }
+                }.isSuccess
             }
         }
 
