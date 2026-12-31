@@ -40,8 +40,8 @@ android {
     defaultConfig {
         applicationId = "com.jasmine"
 
-        versionCode = 32
-        versionName = "0.20.6"
+        versionCode = 33
+        versionName = "0.20.7"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")

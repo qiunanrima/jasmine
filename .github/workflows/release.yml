@@ -18,20 +18,32 @@ concurrency:
 
 jobs:
   get_tag:
-    name: Extract tag name
+    name: Check release signing
     runs-on: 'ubuntu-26.04'
     outputs:
       tag: ${{ steps.extract.outputs.tag }}
+      can_sign: ${{ steps.signing.outputs.ready }}
 
     steps:
       - name: Get tag name
         id: extract
         run: echo "tag=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_OUTPUT
 
+      - name: Check whether the runner can sign APKs
+        id: signing
+        env:
+          READY: ${{ secrets.SIGNING_KEY != '' && secrets.KEY_STORE_PASSWORD != '' && secrets.ALIAS != '' && secrets.KEY_PASSWORD != '' }}
+        run: |
+          echo "ready=$READY" >> "$GITHUB_OUTPUT"
+          if [ "$READY" != "true" ]; then
+            echo "Signing credentials are unavailable. This tag needs locally signed APKs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   build:
     name: Build
     runs-on: 'ubuntu-26.04'
     needs: get_tag
+    if: needs.get_tag.outputs.can_sign == 'true'
 
     steps:
       - name: Checkout
@@ -91,6 +103,7 @@ jobs:
     name: Build (FOSS)
     runs-on: ubuntu-26.04
     needs: get_tag
+    if: needs.get_tag.outputs.can_sign == 'true'
 
     steps:
       - name: Checkout
