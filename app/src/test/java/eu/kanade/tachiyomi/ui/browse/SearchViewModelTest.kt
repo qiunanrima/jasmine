@@ -127,6 +127,37 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun `browse shows Chinese sources on English devices and keeps failures isolated`() = runBlocking {
+        val jm = source(1L)
+        val pica = source(2L)
+        val multi = source(3L)
+        val hidden = source(4L)
+        every { jm.language } returns "zh"
+        every { pica.language } returns "zh"
+        every { multi.language } returns "mul"
+        coEvery { jm.getPopularManga(1) } returns MangasPage(emptyList(), false)
+        coEvery { pica.getPopularManga(1) } throws IllegalStateException("Sign in required")
+        coEvery { multi.getPopularManga(1) } returns MangasPage(emptyList(), false)
+        val sources = listOf(source(0L), pica, multi, hidden, jm)
+        val manager = mockk<SourceManager> { coEvery { getAll() } returns sources }
+        val preferences = preferences()
+        every { preferences.enabledLanguages.get() } returns setOf("en", "mul")
+        every { preferences.pinnedSources.get() } returns setOf("3")
+        every { preferences.disabledSources.get() } returns setOf("4")
+        every { preferences.pinnedSources.changes() } returns emptyFlow()
+        every { preferences.disabledSources.changes() } returns emptyFlow()
+        val networkToLocal = mockk<NetworkToLocalManga>()
+        coEvery { networkToLocal.invoke(any<List<Manga>>()) } answers { firstArg<List<Manga>>() }
+        val model = BrowseViewModel(manager, preferences, networkToLocal, mockk())
+            .also { store.put("browse", it) }
+        val items = withTimeout(5_000) { model.state.first { !it.isLoading }.items }
+        assertEquals(listOf(multi, jm, pica), items.keys.toList())
+        assertTrue(items[jm] is SearchItemResult.Success)
+        assertTrue(items[pica] is SearchItemResult.Error)
+        assertTrue(items[multi] is SearchItemResult.Success)
+    }
+
+    @Test
     fun `no pinned sources still searches all enabled sources by default`() = runBlocking {
         val manager = mockk<SourceManager> { coEvery { getAll() } returns listOf(source(1L), source(2L)) }
         val preferences = preferences()

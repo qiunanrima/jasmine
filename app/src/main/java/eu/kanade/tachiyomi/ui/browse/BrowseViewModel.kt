@@ -83,25 +83,14 @@ class BrowseViewModel(
         val disabledSources = sourcePreferences.disabledSources.get()
         val pinnedSources = sourcePreferences.pinnedSources.get()
 
-        val allCatalogueSources = sourceManager.getAll()
-            .filterNot { it.isLocal() }
-
-        val filtered = allCatalogueSources.filter {
-            "${it.id}" !in disabledSources
-        }
-
-        val sourcesToUse = if (filtered.isNotEmpty()) {
-            filtered
-        } else {
-            allCatalogueSources.filter { "${it.id}" !in disabledSources }
-        }
-
-        return sourcesToUse.sortedWith(
-            compareBy(
-                { "${it.id}" !in pinnedSources },
-                { it.name.lowercase() },
-            ),
-        )
+        return sourceManager.getAll()
+            .filterNot { it.isLocal() || it.id.toString() in disabledSources }
+            .sortedWith(
+                compareBy(
+                    { it.id.toString() !in pinnedSources },
+                    { it.name.lowercase() },
+                ),
+            )
     }
 
     fun loadPopularManga(isRefresh: Boolean = false) {

@@ -76,12 +76,6 @@ class PicacgSource(
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val commentPermissions = MutableStateFlow<Map<String, Boolean>>(emptyMap())
 
-    init {
-        coroutineScope.launch {
-            initChannelOnStartup()
-        }
-    }
-
     private val picaClient: PicaClient by lazy {
         val prefs = getSourcePreferences()
         val quality = prefs.getString(PREF_KEY_IMAGE_QUALITY, PicaImageQuality.HIGH) ?: PicaImageQuality.HIGH
@@ -92,7 +86,12 @@ class PicacgSource(
             appChannel = channel,
         )
         Pica.init(config, tokenStore)
-        Pica.client
+    }
+
+    init {
+        coroutineScope.launch {
+            initChannelOnStartup()
+        }
     }
 
     private fun getEffectiveChannel(): Int {
