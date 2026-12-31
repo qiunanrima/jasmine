@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.source.builtin.picacg
 
 import com.picaapi.PicaClient
 import com.picaapi.PicaConfig
+import com.picaapi.PicaException
 import com.picaapi.PicaTokenStore
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
@@ -31,13 +32,14 @@ class PicacgSessionTest {
         private val workers = Executors.newCachedThreadPool()
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val handler = AtomicReference<(HttpExchange) -> String>({ """{"data":{"token":"new-token"}}""" })
+        var status: (HttpExchange) -> Int = { 200 }
         val url get() = "http://127.0.0.1:${server.address.port}/"
         init {
             server.executor = workers
             server.createContext("/") { exchange ->
                 try {
                     val bytes = handler.get()(exchange).toByteArray()
-                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.sendResponseHeaders(status(exchange), bytes.size.toLong())
                     exchange.responseBody.use { it.write(bytes) }
                 } finally {
                     exchange.close()
@@ -419,5 +421,123 @@ class PicacgSessionTest {
             assertThrows(IllegalStateException::class.java) { session.checkCurrent(snapshot) }
             check(snapshot.client.authorization == "account-A" && client.authorization == "account-B")
         }
+    }
+
+    @Test fun `HTTP and business 401 refresh once persist and retry with new authorization`() {
+        for (status in listOf(401, 200)) {
+            Server().use { server ->
+                val seen = mutableListOf<String>()
+                server.status = { if (it.requestHeaders.getFirst("authorization") == "old") status else 200 }
+                server.handler.set {
+                    val token = it.requestHeaders.getFirst("authorization")
+                    seen += token ?: "login"
+                    when (token) {
+                        "old" -> """{"code":401,"error":"expired"}"""
+                        "fresh" -> """{"data":{"categories":[]}}"""
+                        else -> {
+                            check(it.requestURI.path == "/auth/sign-in")
+                            """{"data":{"token":"fresh"}}"""
+                        }
+                    }
+                }
+                val client = PicaClient(PicaConfig(baseUrl = server.url))
+                val store = Store().apply { value = "old" }
+                val session = PicacgSession({ client }, store)
+                session.authenticated({ "user" to "password" }) { it.getCategories().getOrThrow() }
+                check(seen == listOf("old", "login", "fresh"))
+                check(store.value == "fresh" && client.authorization == "fresh")
+            }
+        }
+    }
+
+    @Test fun `concurrent expired requests share renewal and a late rejection reuses the result`() {
+        Server().use { server ->
+            val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "old"))
+            val session = PicacgSession({ client }, Store())
+            val pending = CountDownLatch(2)
+            val releaseLate = CountDownLatch(1)
+            val logins = AtomicInteger()
+            server.handler.set {
+                logins.incrementAndGet()
+                """{"data":{"token":"fresh"}}"""
+            }
+            fun fetch(late: Boolean) = CompletableFuture.supplyAsync {
+                session.authenticated({ "user" to "pass" }) {
+                    if (it.authorization == "old") {
+                        pending.countDown()
+                        pending.awaitChecked()
+                        if (late) releaseLate.awaitChecked()
+                        throw PicaException(401, null, null, null, null)
+                    }
+                    it.authorization
+                }
+            }
+            val late = fetch(true)
+            try {
+                check(fetch(false).result() == "fresh")
+            } finally {
+                releaseLate.countDown()
+            }
+            check(late.result() == "fresh" && logins.get() == 1)
+        }
+    }
+
+    @Test fun `JWT expiry renews before first request and repeated denial cannot loop`() {
+        Server().use { server ->
+            val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "a.eyJleHAiOjF9.b"))
+            val session = PicacgSession({ client }, Store())
+            val logins = AtomicInteger()
+            server.handler.set {
+                logins.incrementAndGet()
+                """{"data":{"token":"fresh"}}"""
+            }
+            var calls = 0
+            assertThrows(PicaException::class.java) {
+                session.authenticated({ "user" to "pass" }) {
+                    calls++
+                    check(it.authorization == "fresh")
+                    throw PicaException(401, null, null, null, null)
+                }
+            }
+            check(calls == 1 && logins.get() == 1)
+        }
+    }
+
+    @Test fun `denial after logout or account switch never replays as another account`() {
+        Server().use { server ->
+            val client = PicaClient(PicaConfig(baseUrl = server.url, authorization = "old"))
+            val session = PicacgSession({ client }, Store())
+            val old = session.snapshot()
+            var calls = 0
+            assertThrows(IllegalStateException::class.java) {
+                session.authenticated({ error("must not read replacement credentials") }, old) {
+                    calls++
+                    session.logout {}
+                    session.login("other", "pass") {}
+                    throw PicaException(401, null, null, null, null)
+                }
+            }
+            check(calls == 1 && client.authorization == "new-token")
+        }
+    }
+
+    @Test fun `unrelated failures do not replay and missing credentials clear rejected token`() {
+        val client = PicaClient(PicaConfig(authorization = "old"))
+        val store = Store().apply { value = "old" }
+        val session = PicacgSession({ client }, store)
+        var calls = 0
+        for (status in listOf(null, 403, 429, 500)) {
+            assertThrows(PicaException::class.java) {
+                session.authenticated({ error("must not sign in") }) {
+                    calls++
+                    throw PicaException(status, null, null, null, null)
+                }
+            }
+        }
+        check(calls == 4 && store.value == "old")
+        assertThrows(IllegalStateException::class.java) {
+            session.authenticated({ null }) { throw PicaException(401, null, null, null, null) }
+        }
+        check(store.value == null && client.authorization == null)
     }
 }

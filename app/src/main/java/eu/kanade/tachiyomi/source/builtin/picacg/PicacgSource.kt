@@ -226,8 +226,7 @@ class PicacgSource(
     override val supportsCategories: Boolean = true
 
     override suspend fun fetchCategories() = withContext(Dispatchers.IO) {
-        ensureLoggedIn()
-        val names = picaClient.getCategories().getOrThrow().categories.orEmpty()
+        val names = authenticated { it.getCategories().getOrThrow() }.categories.orEmpty()
             .filter { !it.isWeb }
             .mapNotNull { it.title?.takeIf(String::isNotBlank) }
             .distinct()
@@ -272,14 +271,12 @@ class PicacgSource(
     override val client: OkHttpClient get() = picaClient.rawHttpClient
 
     override suspend fun fetchPopularComics(page: Int): AlignedPageResult {
-        ensureLoggedIn()
-        val res = picaClient.getComics(page = page, sort = PicaSort.MOST_LIKES).getOrThrow()
+        val res = authenticated { it.getComics(page = page, sort = PicaSort.MOST_LIKES).getOrThrow() }
         return parseComicListData(res.comics)
     }
 
     override suspend fun fetchLatestComics(page: Int): AlignedPageResult {
-        ensureLoggedIn()
-        val res = picaClient.getComics(page = page, sort = PicaSort.NEWEST).getOrThrow()
+        val res = authenticated { it.getComics(page = page, sort = PicaSort.NEWEST).getOrThrow() }
         return parseComicListData(res.comics)
     }
 
@@ -290,8 +287,7 @@ class PicacgSource(
     }
 
     suspend fun fetchFavoriteComics(page: Int, sort: String): AlignedPageResult {
-        ensureLoggedIn()
-        val res = picaClient.getFavouriteComics(sort = sort, page = page).getOrThrow()
+        val res = authenticated { it.getFavouriteComics(sort = sort, page = page).getOrThrow() }
         return parseComicListData(res.comics)
     }
 
@@ -304,21 +300,23 @@ class PicacgSource(
     private suspend fun setFavorite(comicId: String, desired: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         val cleanId = extractComicId(comicId)
         runCatching {
-            ensureLoggedIn()
+            session.ensureLoggedIn(::credentials)
             val snapshot = session.snapshot()
             favoriteMutex.withLock {
                 ensureFavoriteState(
                     desired = desired,
                     currentState = {
                         session.checkCurrent(snapshot)
-                        val state = snapshot.client.getComicDetail(cleanId).getOrThrow().comic?.isFavourite
+                        val state = session.authenticated(::credentials, snapshot) {
+                            it.getComicDetail(cleanId).getOrThrow().comic?.isFavourite
+                        }
                             ?: throw IllegalStateException("Could not read PicACG favorite state: $cleanId")
                         session.checkCurrent(snapshot)
                         state
                     },
                     toggle = {
                         session.checkCurrent(snapshot)
-                        snapshot.client.favouriteComic(cleanId).getOrThrow()
+                        session.authenticated(::credentials, snapshot) { it.favouriteComic(cleanId).getOrThrow() }
                     },
                 )
             }
@@ -348,9 +346,8 @@ class PicacgSource(
         .onStart { supportsCommentsFor(manga) }
 
     override suspend fun fetchComments(comicId: String, page: Int): AlignedCommentPage = withContext(Dispatchers.IO) {
-        ensureLoggedIn()
         val cleanId = extractComicId(comicId)
-        val res = picaClient.getComicComments(cleanId, page).getOrThrow()
+        val res = authenticated { it.getComicComments(cleanId, page).getOrThrow() }
         val commentsData = res.comments
         val rawList = commentsData?.docs.orEmpty()
         val topList = if (page == 1) res.topComments.orEmpty() else emptyList()
@@ -409,30 +406,23 @@ class PicacgSource(
 
     override suspend fun postComment(comicId: String, content: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureLoggedIn()
             val cleanId = extractComicId(comicId)
-            val res = picaClient.postComicComment(cleanId, content)
-            if (res is com.picaapi.PicaResult.Failure) {
-                throw res.toException()
-            }
+            authenticated { it.postComicComment(cleanId, content).getOrThrow() }
+            Unit
         }
     }
 
     override suspend fun replyComment(commentId: String, content: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureLoggedIn()
-            val res = picaClient.replyComment(commentId, content)
-            if (res is com.picaapi.PicaResult.Failure) {
-                throw res.toException()
-            }
+            authenticated { it.replyComment(commentId, content).getOrThrow() }
+            Unit
         }
     }
 
     override suspend fun fetchCommentReplies(commentId: String, page: Int): AlignedCommentPage = withContext(
         Dispatchers.IO,
     ) {
-        ensureLoggedIn()
-        val res = picaClient.getCommentChildren(commentId, page).getOrThrow()
+        val res = authenticated { it.getCommentChildren(commentId, page).getOrThrow() }
         val commentsData = res.comments
         val rawList = commentsData?.docs.orEmpty()
         val imageServer = picaClient.config.imageServer
@@ -483,16 +473,12 @@ class PicacgSource(
 
     override suspend fun likeComment(commentId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            ensureLoggedIn()
-            val res = picaClient.likeComment(commentId)
-            if (res is com.picaapi.PicaResult.Failure) {
-                throw res.toException()
-            }
+            authenticated { it.likeComment(commentId).getOrThrow() }
+            Unit
         }
     }
 
     override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult {
-        ensureLoggedIn()
         var categories: List<String> = emptyList()
         var sort = PicaSort.NEWEST
 
@@ -507,22 +493,23 @@ class PicacgSource(
         }
 
         val res = if (query.isNotBlank()) {
-            picaClient.searchComics(
-                keyword = query.trim(),
-                sort = sort,
-                categories = categories.takeIf { it.isNotEmpty() },
-                page = page,
-            ).getOrThrow()
+            authenticated { client ->
+                client.searchComics(
+                    keyword = query.trim(),
+                    sort = sort,
+                    categories = categories.takeIf { it.isNotEmpty() },
+                    page = page,
+                ).getOrThrow()
+            }
         } else {
             val category = picacgBrowsingCategory(categories)
-            picaClient.getComics(page = page, category = category, sort = sort).getOrThrow()
+            authenticated { it.getComics(page = page, category = category, sort = sort).getOrThrow() }
         }
         return parseComicListData(res.comics)
     }
 
     override suspend fun fetchMangaDetails(comicId: String): SManga {
-        ensureLoggedIn()
-        val detail = picaClient.getComicDetail(comicId).getOrThrow().comic
+        val detail = authenticated { it.getComicDetail(comicId).getOrThrow() }.comic
             ?: throw IllegalStateException("未获取到漫画详情: $comicId")
         commentPermissions.update { it + (comicId to detail.isAllowComment) }
 
@@ -547,8 +534,7 @@ class PicacgSource(
      * 获取所有章节。由于 PicACG 接口章节做了分页 (20 条/页)，此处遍历所有分页合并。
      */
     override suspend fun fetchChapterList(comicId: String): List<SChapter> {
-        ensureLoggedIn()
-        val allEpisodes = picaClient.getAllComicEpisodes(comicId).getOrThrow()
+        val allEpisodes = authenticated { it.getAllComicEpisodes(comicId).getOrThrow() }
 
         return allEpisodes.map { ep ->
             SChapter.create().apply {
@@ -562,13 +548,12 @@ class PicacgSource(
     }
 
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> {
-        ensureLoggedIn()
         // 章节 URL 形如 /comics/{comicId}/order/{order}?epId={epId}。
         // 不能用 extractComicId()（它对章节 URL 会错误地取到末尾的 order，
         // 导致服务端返回 400/1022 "invalid id"）。
         val comicId = chapter.url.substringAfter("/comics/").substringBefore("/order/")
         val order = chapter.url.substringAfter("/order/").substringBefore('?').toIntOrNull() ?: 1
-        val pages = picaClient.getAllComicPagesByOrder(comicId, order).getOrThrow()
+        val pages = authenticated { it.getAllComicPagesByOrder(comicId, order).getOrThrow() }
 
         return pages.mapIndexed { index, pageObj ->
             val imgUrl = pageObj.toImageUrl(picaClient.config.imageServer).orEmpty()
@@ -601,12 +586,20 @@ class PicacgSource(
             title = "账号 / 邮箱"
             summary = "用于登录 PicACG"
             dialogTitle = "输入账号或邮箱"
+            setOnPreferenceChangeListener { _, value ->
+                if (value != text) logout()
+                true
+            }
         }
         val passwordPref = EditTextPreference(screen.context).apply {
             key = PREF_KEY_PASSWORD
             title = "密码"
             summary = "用于登录 PicACG"
             dialogTitle = "输入密码"
+            setOnPreferenceChangeListener { _, value ->
+                if (value != text) session.logout {}
+                true
+            }
         }
         val channelPref = ListPreference(screen.context).apply {
             key = PREF_KEY_CHANNEL
@@ -729,17 +722,14 @@ class PicacgSource(
         return AlignedPageResult(mangas, hasNext)
     }
 
-    private fun ensureLoggedIn() {
-        session.ensureLoggedIn {
-            val email = getSourcePreferences().getString(PREF_KEY_EMAIL, null)
-            val password = getSourcePreferences().getString(PREF_KEY_PASSWORD, null)
-            if (!email.isNullOrBlank() && !password.isNullOrBlank()) {
-                email to password
-            } else {
-                null
-            }
-        }
+    private fun credentials(): Pair<String, String>? {
+        val prefs = getSourcePreferences()
+        val email = prefs.getString(PREF_KEY_EMAIL, null)
+        val password = prefs.getString(PREF_KEY_PASSWORD, null)
+        return if (!email.isNullOrBlank() && !password.isNullOrBlank()) email to password else null
     }
+
+    private fun <T> authenticated(request: (PicaClient) -> T) = session.authenticated(::credentials, request = request)
 
     private fun parseIsoDate(isoString: String?): Long {
         if (isoString.isNullOrBlank()) return 0L
