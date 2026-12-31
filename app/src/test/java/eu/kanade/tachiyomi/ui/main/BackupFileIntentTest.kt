@@ -56,7 +56,7 @@ class BackupFileIntentTest {
 
     @Test
     fun `generic MIME alone does not accept unrelated documents`() {
-        displayName("document.pdf")
+        val _ = displayName("document.pdf")
 
         commonProviderMimeTypes.forEach { mime ->
             every { intent.type } returns mime
@@ -68,7 +68,7 @@ class BackupFileIntentTest {
 
     @Test
     fun `common provider MIME accepts opaque URI with backup display name`() {
-        displayName("backup.tachibk")
+        val _ = displayName("backup.tachibk")
 
         commonProviderMimeTypes.forEach { mime ->
             every { intent.type } returns mime
@@ -93,7 +93,7 @@ class BackupFileIntentTest {
 
     @Test
     fun `MIME provider failure still allows display name fallback`() {
-        displayName("backup.tachibk")
+        val _ = displayName("backup.tachibk")
         every { resolver.getType(uri) } throws SecurityException("No MIME metadata")
 
         assertTrue(context.isBackupFileIntent(intent))

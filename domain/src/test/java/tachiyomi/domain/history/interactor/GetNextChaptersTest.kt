@@ -42,7 +42,7 @@ class GetNextChaptersTest {
     @Test
     fun `excluded current chapter retains its position after earlier visible chapters`() = runTest {
         val earlier = Chapter.create().copy(id = 1, sourceOrder = 2, read = true)
-        val current = Chapter.create().copy(id = 2, sourceOrder = 1, read = true, scanlator = "Hidden")
+        val current = Chapter.create().copy(id = 2, sourceOrder = 1, read = true, scanlators = listOf("Hidden"))
         val later = Chapter.create().copy(id = 3, sourceOrder = 0)
         coEvery { getManga.await(1) } returns Manga.create().copy(id = 1)
         coEvery { getChapters.await(1, false) } returns listOf(earlier, current, later)

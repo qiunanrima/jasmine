@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.source.builtin.fourkhd
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
 import com.fourkhd.FourKhdClient
@@ -37,7 +38,7 @@ class FourKhdSource(
 ) : BaseAlignedMangaSource(), MangaUrlIdentitySource {
 
     override val name: String = "4KHD"
-    override val lang: String = "all"
+    override val language: String = "mul"
 
     override val baseUrl: String
         get() = getSourcePreferences().getString(PREF_KEY_BASE_URL, FourKhdConstants.DEFAULT_BASE_URL)
@@ -101,7 +102,7 @@ class FourKhdSource(
     private fun FourKhdPost.toChapter(): SChapter = SChapter.create().apply {
         url = rememberPermalink(this@toChapter)
         name = "Gallery"
-        chapter_number = 1f
+        number = "1"
         date_upload = parseDate(date)
     }
 
@@ -136,8 +137,8 @@ class FourKhdSource(
 
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> = withContext(Dispatchers.IO) {
         val slug = extractComicId(chapter.url)
-        runInterruptible { getClient().getPostImages(slug).getOrThrow() }.mapIndexed { index, imageUrl ->
-            Page(index, url = imageUrl, imageUrl = imageUrl)
+        runInterruptible { getClient().getPostImages(slug).getOrThrow() }.map { imageUrl ->
+            Page(url = imageUrl, imageUrl = imageUrl)
         }
     }
 
@@ -175,14 +176,14 @@ class FourKhdSource(
         title = this@toManga.title
         thumbnail_url = thumbnailUrl.orEmpty()
         description = Jsoup.parse(contentHtml).text().takeIf { it.isNotBlank() }
-        genre = categories.joinToString(", ").takeIf { it.isNotBlank() }
+        genres = categories.filter { it.isNotBlank() }
         status = SManga.COMPLETED
         url = rememberPermalink(this@toManga)
     }
 
     private fun rememberPermalink(post: FourKhdPost): String {
         val link = post.link.toHttpUrl().toString()
-        getSourcePreferences().edit().putString(permalinkKey(post.slug), link).apply()
+        getSourcePreferences().edit { putString(permalinkKey(post.slug), link) }
         return link
     }
 

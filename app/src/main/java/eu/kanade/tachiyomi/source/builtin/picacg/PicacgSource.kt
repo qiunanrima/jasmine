@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.source.builtin.picacg
 
 import android.content.Context
 import android.widget.Toast
+import androidx.core.content.edit
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.Preference
@@ -9,10 +10,10 @@ import androidx.preference.PreferenceScreen
 import com.picaapi.FilePicaTokenStore
 import com.picaapi.Pica
 import com.picaapi.PicaClient
-import com.picaapi.PicaSession
 import com.picaapi.PicaConfig
 import com.picaapi.PicaImageQuality
 import com.picaapi.PicaNetworking
+import com.picaapi.PicaSession
 import com.picaapi.PicaSignature
 import com.picaapi.PicaSort
 import com.picaapi.coverUrl
@@ -122,7 +123,7 @@ class PicacgSource(
             // 自动测速模式：先使用上次生效的分流，随后进行后台测速选取最优分流
             val prev = prefs.getInt(PREF_KEY_ACTIVE_CHANNEL, 1)
             applyChannel(prev)
-            runSpeedTest()
+            val _ = runSpeedTest()
         }
     }
 
@@ -192,16 +193,14 @@ class PicacgSource(
         }
 
         val prefs = getSourcePreferences()
-        prefs.edit()
-            .putString(PREF_KEY_CHANNEL_LATENCIES, summary)
-            .apply()
+        prefs.edit { putString(PREF_KEY_CHANNEL_LATENCIES, summary) }
 
         val mode = prefs.getString(PREF_KEY_CHANNEL, CHANNEL_AUTO) ?: CHANNEL_AUTO
         if (mode == CHANNEL_AUTO) {
             val valid = results.filter { it.second < Long.MAX_VALUE }
             val best = valid.minByOrNull { it.second }
             if (best != null) {
-                prefs.edit().putInt(PREF_KEY_ACTIVE_CHANNEL, best.first).apply()
+                prefs.edit { putInt(PREF_KEY_ACTIVE_CHANNEL, best.first) }
                 applyChannel(best.first)
             }
         } else {
@@ -253,19 +252,17 @@ class PicacgSource(
     override suspend fun login(account: String, password: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             session.login(account, password) {
-                getSourcePreferences().edit()
-                    .putString(PREF_KEY_EMAIL, account)
-                    .putString(PREF_KEY_PASSWORD, password)
-                    .apply()
+                getSourcePreferences().edit {
+                    putString(PREF_KEY_EMAIL, account)
+                    putString(PREF_KEY_PASSWORD, password)
+                }
             }
         }
     }
 
     override fun logout() {
         session.logout {
-            getSourcePreferences().edit()
-                .remove(PREF_KEY_PASSWORD)
-                .apply()
+            getSourcePreferences().edit { remove(PREF_KEY_PASSWORD) }
         }
     }
 
@@ -327,6 +324,7 @@ class PicacgSource(
     }
 
     override val supportsComments: Boolean = true
+    override val supportsCommentLikes: Boolean = true
     override val canPostComment: Boolean get() = isUserLoggedIn
 
     override suspend fun supportsCommentsFor(manga: SManga): Boolean = withContext(Dispatchers.IO) {
@@ -344,7 +342,7 @@ class PicacgSource(
     override fun observeCommentsSupport(manga: SManga): Flow<Boolean> = commentPermissions
         .map { permissions -> isCommentAllowed(supportsComments, permissions[extractComicId(manga.url)]) }
         .distinctUntilChanged()
-        .onStart { supportsCommentsFor(manga) }
+        .onStart { val _ = supportsCommentsFor(manga) }
 
     override suspend fun fetchComments(comicId: String, page: Int): AlignedCommentPage = withContext(Dispatchers.IO) {
         val cleanId = extractComicId(comicId)
@@ -408,14 +406,14 @@ class PicacgSource(
     override suspend fun postComment(comicId: String, content: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanId = extractComicId(comicId)
-            authenticated { it.postComicComment(cleanId, content).getOrThrow() }
+            val _ = authenticated { it.postComicComment(cleanId, content).getOrThrow() }
             Unit
         }
     }
 
     override suspend fun replyComment(commentId: String, content: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            authenticated { it.replyComment(commentId, content).getOrThrow() }
+            val _ = authenticated { it.replyComment(commentId, content).getOrThrow() }
             Unit
         }
     }
@@ -474,7 +472,7 @@ class PicacgSource(
 
     override suspend fun likeComment(commentId: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            authenticated { it.likeComment(commentId).getOrThrow() }
+            val _ = authenticated { it.likeComment(commentId).getOrThrow() }
             Unit
         }
     }
@@ -524,7 +522,7 @@ class PicacgSource(
             val genres = mutableListOf<String>()
             detail.categories?.let { genres.addAll(it) }
             detail.tags?.let { genres.addAll(it) }
-            this.genre = genres.distinct().joinToString(", ")
+            this.genres = genres.distinct()
 
             this.status = if (detail.isFinished) SManga.COMPLETED else SManga.ONGOING
             this.thumbnail_url = detail.thumb?.toImageUrl(picaClient.config.imageServer).orEmpty()
@@ -537,15 +535,15 @@ class PicacgSource(
     override suspend fun fetchChapterList(comicId: String): List<SChapter> {
         val allEpisodes = authenticated { it.getAllComicEpisodes(comicId).getOrThrow() }
 
-        return allEpisodes.map { ep ->
+        return allEpisodes.sortedByDescending { it.order }.map { ep ->
             SChapter.create().apply {
                 this.url = "/comics/$comicId/order/${ep.order}"
                 this.name = ep.title.takeIf { !it.isNullOrBlank() } ?: "第 ${ep.order} 话"
-                this.chapter_number = ep.order.toFloat()
+                this.number = ep.order.toString()
                 this.date_upload = parseIsoDate(ep.updatedAt)
             }
             // Sources must return newest first; the chapter UI controls reading/display order.
-        }.sortedByDescending { it.chapter_number }
+        }
     }
 
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> {
@@ -556,9 +554,9 @@ class PicacgSource(
         val order = chapter.url.substringAfter("/order/").substringBefore('?').toIntOrNull() ?: 1
         val pages = authenticated { it.getAllComicPagesByOrder(comicId, order).getOrThrow() }
 
-        return pages.mapIndexed { index, pageObj ->
+        return pages.map { pageObj ->
             val imgUrl = pageObj.toImageUrl(picaClient.config.imageServer).orEmpty()
-            Page(index, url = imgUrl, imageUrl = imgUrl)
+            Page(url = imgUrl, imageUrl = imgUrl)
         }
     }
 
@@ -716,7 +714,7 @@ class PicacgSource(
                 this.title = comic.title.orEmpty()
                 this.author = comic.author.orEmpty()
                 this.thumbnail_url = comic.thumb?.toImageUrl(picaClient.config.imageServer).orEmpty()
-                this.genre = comic.categories?.joinToString(", ")
+                this.genres = comic.categories.orEmpty()
                 this.status = if (comic.isFinished) SManga.COMPLETED else SManga.ONGOING
                 val metaParts = mutableListOf<String>()
                 if (comic.likesCount > 0) metaParts.add("${comic.likesCount} 爱心")

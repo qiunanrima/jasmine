@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.source.builtin.jmcomic
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -129,10 +130,10 @@ class JmcomicSource(
                         check(isCurrent(attempt)) { "JMComic 设置或会话已改变，请重试登录" }
                         authenticatedAccount = account.trim()
                         authenticatedClient = attempt.client
-                        getSourcePreferences().edit()
-                            .putString(PREF_KEY_USERNAME, account.trim())
-                            .putString(PREF_KEY_PASSWORD, password.trim())
-                            .apply()
+                        getSourcePreferences().edit {
+                            putString(PREF_KEY_USERNAME, account.trim())
+                            putString(PREF_KEY_PASSWORD, password.trim())
+                        }
                     }
                 }.onFailure { if (it is CancellationException) throw it }
             }
@@ -142,10 +143,10 @@ class JmcomicSource(
     @Synchronized
     override fun logout() {
         invalidateClient()
-        getSourcePreferences().edit()
-            .remove(PREF_KEY_USERNAME)
-            .remove(PREF_KEY_PASSWORD)
-            .apply()
+        getSourcePreferences().edit {
+            remove(PREF_KEY_USERNAME)
+            remove(PREF_KEY_PASSWORD)
+        }
     }
 
     private data class ImageClient(val host: String, val port: Int, val client: OkHttpClient)
@@ -341,14 +342,6 @@ class JmcomicSource(
         }
     }
 
-    override suspend fun likeComment(commentId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            ensureLoggedIn()
-            getClient().voteComment(commentId, io.github.jukomu.jmcomic.api.enums.VoteType.UP).getOrThrow()
-            Unit
-        }
-    }
-
     override suspend fun fetchSearchComics(page: Int, query: String, filters: FilterList): AlignedPageResult {
         ensureLoggedIn()
         var orderBy = OrderBy.LATEST
@@ -392,7 +385,7 @@ class JmcomicSource(
             val genres = mutableListOf<String>()
             album.category()?.title()?.takeIf { it.isNotBlank() }?.let { genres.add(it) }
             album.tags()?.let { genres.addAll(it) }
-            this.genre = genres.distinct().joinToString(", ")
+            this.genres = genres.distinct()
 
             this.thumbnail_url = album.image()
             this.status = SManga.UNKNOWN
@@ -413,20 +406,20 @@ class JmcomicSource(
                 SChapter.create().apply {
                     this.url = "/album/$comicId/photo/$comicId"
                     this.name = "全一话"
-                    this.chapter_number = 1f
+                    this.number = "1"
                     this.date_upload = album.addTime()?.toLongOrNull()?.let { it * 1000L } ?: 0L
                 },
             )
         }
 
-        return metas.map { meta ->
+        return metas.sortedByDescending { it.sortOrder() }.map { meta ->
             SChapter.create().apply {
                 this.url = "/album/$comicId/photo/${meta.id()}"
                 this.name = meta.title().takeIf { !it.isNullOrBlank() } ?: "第 ${meta.sortOrder()} 话"
-                this.chapter_number = meta.sortOrder().toFloat()
+                this.number = meta.sortOrder().toString()
                 this.date_upload = album.addTime()?.toLongOrNull()?.let { it * 1000L } ?: 0L
             }
-        }.sortedByDescending { it.chapter_number }
+        }
     }
 
     /**
@@ -438,11 +431,11 @@ class JmcomicSource(
         val photoId = chapter.url.substringAfter("/photo/").substringBefore('?')
         val images = getClient().getComicPages(photoId).getOrThrow()
 
-        return images.mapIndexed { index, img ->
+        return images.map { img ->
             val pageUrl = img.downloadUrl
             val fragment = "scrambleId=${img.scrambleId()}&photoId=${img.photoId()}&filename=${img.filename()}"
             val fullUrl = "$pageUrl#$fragment"
-            Page(index, url = fullUrl, imageUrl = fullUrl)
+            Page(url = fullUrl, imageUrl = fullUrl)
         }
     }
 
@@ -457,10 +450,10 @@ class JmcomicSource(
         val oldHost = prefs.getString(PREF_KEY_BASE_URL, null)
         val node = jmNode(oldMode, oldHost)
         if (oldMode == "HTML" || (node.host == null && !oldHost.isNullOrBlank())) {
-            prefs.edit()
-                .putString(PREF_KEY_CLIENT_TYPE, if (node.type == ClientType.HTML) "WEB" else "API")
-                .putString(PREF_KEY_BASE_URL, node.host.orEmpty())
-                .apply()
+            prefs.edit {
+                putString(PREF_KEY_CLIENT_TYPE, if (node.type == ClientType.HTML) "WEB" else "API")
+                putString(PREF_KEY_BASE_URL, node.host.orEmpty())
+            }
         }
         val clientTypePref = ListPreference(screen.context).apply {
             key = PREF_KEY_CLIENT_TYPE

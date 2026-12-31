@@ -53,9 +53,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import cafe.adriel.voyager.core.screen.Screen
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
@@ -73,6 +70,7 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.app.di.appGraph
+import mihon.core.navigation.LocalNavigator
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Close
@@ -89,11 +87,11 @@ import tachiyomi.presentation.core.screens.EmptyScreen
 data class MangaCommentScreen(
     val mangaId: Long,
     val initialComicTitle: String? = null,
-) : Screen {
+) {
 
     @Composable
-    override fun Content() {
-        val navigator = LocalNavigator.currentOrThrow
+    fun Content() {
+        val navigator = LocalNavigator.current
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val snackbarHostState = remember { SnackbarHostState() }
@@ -124,7 +122,7 @@ data class MangaCommentScreen(
         fun loadComments(page: Int, isRefresh: Boolean = false) {
             val src = alignedSource ?: return
             val cId = comicId ?: return
-            commentState.load(
+            val _ = commentState.load(
                 page = page,
                 isRefresh = isRefresh,
                 fetch = { src.fetchComments(cId, it) },
@@ -258,7 +256,7 @@ data class MangaCommentScreen(
                                         onClick = {
                                             if (inputText.isBlank() || isSubmitting) return@IconButton
                                             val cId = comicId ?: return@IconButton
-                                            commentState.submit(
+                                            val _ = commentState.submit(
                                                 post = { content, target ->
                                                     if (target != null) {
                                                         src.replyComment(cId, target.id, content)
@@ -635,7 +633,9 @@ private fun CommentCardItem(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CommentLikeButton(comment = comment, onLike = onLike)
+                if (alignedSource?.supportsCommentLikes == true) {
+                    CommentLikeButton(comment = comment, onLike = onLike)
+                }
 
                 // 子回复展开按钮
                 if (loadedReplies.isNotEmpty() || comment.replyCount > 0) {
@@ -716,6 +716,7 @@ private fun CommentCardItem(
                             SubReplyItem(
                                 reply = reply,
                                 context = context,
+                                canLike = alignedSource?.supportsCommentLikes == true,
                                 canReply = canReply,
                                 onLike = onLike,
                                 onReply = { onReplyTarget(reply) },
@@ -753,6 +754,7 @@ private fun SubReplyItem(
     reply: AlignedComment,
     context: Context,
     canReply: Boolean,
+    canLike: Boolean,
     onLike: suspend (AlignedComment) -> Boolean,
     onReply: () -> Unit,
 ) {
@@ -866,7 +868,7 @@ private fun SubReplyItem(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                CommentLikeButton(comment = reply, onLike = onLike)
+                if (canLike) CommentLikeButton(comment = reply, onLike = onLike)
             }
         }
     }
@@ -887,7 +889,7 @@ private fun CommentLikeButton(
                 scope.launch {
                     isLoading = true
                     try {
-                        onLike(comment)
+                        val _ = onLike(comment)
                     } finally {
                         isLoading = false
                     }

@@ -1,52 +1,15 @@
 package tachiyomi.domain.chapter.model
 
-import kotlinx.serialization.json.JsonObject
+import mihon.domain.common.PartialUpdate
+import kotlin.time.Instant
 
-data class ChapterUpdate(
-    val id: Long,
-    val mangaId: Long? = null,
-    val read: Boolean? = null,
-    val bookmark: Boolean? = null,
-    val lastPageRead: Long? = null,
-    val dateFetch: Long? = null,
-    val sourceOrder: Long? = null,
-    val url: String? = null,
-    val name: String? = null,
-    val dateUpload: Long? = null,
-    val chapterNumber: Double? = null,
-    val scanlator: String? = null,
-    val version: Long? = null,
-    val memo: JsonObject? = null,
-    val clearScanlator: Boolean = false,
-)
+class ChapterUpdate(val id: Long, block: ChapterUpdate.() -> Unit) : PartialUpdate() {
+    var read: Boolean? by field(null)
+    var bookmark: Boolean? by field(null)
+    var lastPageRead: Int? by field(null)
+    var dateFetch: Instant? by field(null)
 
-fun Chapter.toChapterUpdate(): ChapterUpdate {
-    return ChapterUpdate(
-        id,
-        mangaId,
-        read,
-        bookmark,
-        lastPageRead,
-        dateFetch,
-        sourceOrder,
-        url,
-        name,
-        dateUpload,
-        chapterNumber,
-        scanlator,
-        version,
-        memo,
-    )
+    init {
+        block()
+    }
 }
-
-/** Source refreshes must never write a snapshot of the reader's state. */
-fun Chapter.toSourceChapterUpdate(): ChapterUpdate = ChapterUpdate(
-    id = id,
-    name = name,
-    dateUpload = dateUpload,
-    chapterNumber = chapterNumber,
-    sourceOrder = sourceOrder,
-    scanlator = scanlator,
-    memo = memo,
-    clearScanlator = scanlator == null,
-)

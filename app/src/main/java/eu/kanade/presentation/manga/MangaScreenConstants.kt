@@ -13,6 +13,7 @@ enum class DownloadAction {
 enum class EditCoverAction {
     EDIT,
     DELETE,
+    ADD_TO_LIBRARY,
 }
 
 enum class MangaScreenItem {

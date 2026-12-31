@@ -50,9 +50,9 @@
         "index.py",
         "requirements.txt"
       ],
-      "tree": "1bfa05fe0b1d0ab0255a9bc95dba7cf4c8992913",
+      "tree": "34ae5ece2fd9b02e238961dec99654521f4406ad",
       "patch": "Ehentai-api-Java.patch",
-      "sha256": "a4e3152d578e032fe380d4cbbe17cdde00b48f2a22acc33e93cc96f53c1785b2"
+      "sha256": "f56e6585669c35ec0d2a69bfa5a20a436d96c5a38414d6e38ec830acf9cb3072"
     }
   ]
 }

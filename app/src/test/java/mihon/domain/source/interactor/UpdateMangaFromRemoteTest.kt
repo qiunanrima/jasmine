@@ -8,6 +8,7 @@ import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -38,11 +39,13 @@ class UpdateMangaFromRemoteTest {
             SManga.create().apply { title = "Remote" },
             emptyList(),
         )
-        coEvery { mangas.update(any()) } returns false
+        every { source.language } returns "en"
+        coEvery { mangas.updateRemote(any()) } returns false
 
-        assertTrue(update(source, manga, fetchChapters = true).isFailure)
-        coVerify(exactly = 0) { sync.await(any(), any(), any(), any(), any()) }
-        coVerify(exactly = 0) { mangas.getMangaById(any()) }
+        assertTrue(update(source, manga, updateChapters = true).isFailure)
+        coVerify(exactly = 1) { val _ = mangas.updateRemote(any()) }
+        coVerify(exactly = 0) { val _ = sync.await(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { val _ = mangas.getMangaById(any()) }
     }
 
     @Test
@@ -50,7 +53,7 @@ class UpdateMangaFromRemoteTest {
         coEvery { chapters.getChapterByMangaId(manga.id, false) } throws CancellationException("cancel")
         var cancelled = false
         try {
-            update(source, manga, fetchChapters = true)
+            val _ = update(source, manga, updateChapters = true)
         } catch (_: CancellationException) {
             cancelled = true
         }

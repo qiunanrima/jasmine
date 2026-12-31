@@ -9,16 +9,19 @@ interface TrackRepository {
 
     suspend fun getTracksByMangaId(mangaId: Long): List<Track>
 
+    suspend fun getTracksByMangaIds(mangaIds: List<Long>): Map<Long, List<Track>>
+
+    suspend fun getTracks(): List<Track>
+
     fun getTracksAsFlow(): Flow<List<Track>>
 
     fun getTracksByMangaIdAsFlow(mangaId: Long): Flow<List<Track>>
 
     suspend fun delete(mangaId: Long, trackerId: Long)
 
-    suspend fun insert(track: Track)
-
-    /** Updates an existing row only while its complete target identity still matches [expected]. */
     suspend fun updateIfTargetUnchanged(expected: Track, track: Track): Boolean
 
-    suspend fun insertAll(tracks: List<Track>)
+    suspend fun upsert(track: Track)
+
+    suspend fun upsertAll(tracks: List<Track>)
 }

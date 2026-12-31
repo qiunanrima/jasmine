@@ -12,6 +12,7 @@ import tachiyomi.core.common.preference.getEnum
 import tachiyomi.core.common.preference.getEnumSet
 import tachiyomi.core.common.preference.getLongArray
 import tachiyomi.domain.library.model.LibraryDisplayMode
+import tachiyomi.domain.manga.model.ContentRating
 
 @Inject
 @SingleIn(AppScope::class)
@@ -40,6 +41,11 @@ class SourcePreferences(
     val lastUsedSource: Preference<Long> = preferenceStore.getLong(
         Preference.appStateKey("last_catalogue_source"),
         -1,
+    )
+
+    val maxContentRating: Preference<ContentRating> = preferenceStore.getEnum(
+        "max_content_rating",
+        ContentRating.Adults,
     )
 
     val migrationSortingMode: Preference<SetMigrateSorting.Mode> = preferenceStore.getEnum(

@@ -16,14 +16,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import tachiyomi.data.Chapters
 import tachiyomi.data.Database
-import tachiyomi.data.DateColumnAdapter
-import tachiyomi.data.History
-import tachiyomi.data.Mangas
-import tachiyomi.data.MemoColumnAdapter
-import tachiyomi.data.StringListColumnAdapter
-import tachiyomi.data.UpdateStrategyColumnAdapter
+import tachiyomi.data.DatabaseBindings
 import tachiyomi.data.chapter.ChapterRepositoryImpl
 import tachiyomi.data.manga.MangaRepositoryImpl
 import tachiyomi.data.source.BaseSourcePagingSource
@@ -32,7 +26,7 @@ import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.source.service.SourceManager
-import java.util.Date
+import kotlin.time.Instant
 
 class EhGalleryIdentityTest {
     @Test
@@ -49,11 +43,19 @@ class EhGalleryIdentityTest {
         withDatabase { database ->
             val repository = MangaRepositoryImpl(database)
             val legacy = repository.insertNetworkManga(
-                listOf(manga("https://e-hentai.org/g/123/abcdef/").copy(favorite = true, dateAdded = 1234)),
+                listOf(
+                    manga("https://e-hentai.org/g/123/abcdef/").copy(favoriteAt = Instant.fromEpochMilliseconds(1234)),
+                ),
             ).single()
-            repository.update(MangaUpdate(id = legacy.id, notes = "keep my note", viewerFlags = 7))
+            val _ = repository.update(
+                MangaUpdate(legacy.id) {
+                    notes = "keep my note"
+                    viewerFlags = 7
+                },
+            )
             val chapterRepository = ChapterRepositoryImpl(database)
-            val chapter = chapterRepository.addAll(
+            val chapter = chapterRepository.updateFromRemote(
+                emptyList(),
                 listOf(
                     Chapter.create().copy(
                         mangaId = legacy.id,
@@ -64,12 +66,13 @@ class EhGalleryIdentityTest {
                         lastPageRead = 17,
                     ),
                 ),
+                emptyList(),
             ).single()
             val savedChapter = chapterRepository.getChapterById(chapter.id)
             assertTrue(savedChapter!!.read)
             assertTrue(savedChapter.bookmark)
-            assertEquals(17L, savedChapter.lastPageRead)
-            database.historyQueries.upsert(chapter.id, Date(12345), 98)
+            assertEquals(17, savedChapter.lastPageRead)
+            database.historyQueries.upsert(Instant.fromEpochMilliseconds(12345), 98, chapter.id)
             val importer = importer(repository)
 
             val search = importer(manga("/comic/123_abcdef"))
@@ -79,14 +82,14 @@ class EhGalleryIdentityTest {
             assertEquals(legacy.id, favorite.id)
             assertEquals(legacy.url, search.url)
             assertTrue(search.favorite)
-            assertEquals(1234L, search.dateAdded)
+            assertEquals(1234L, search.favoriteAt?.toEpochMilliseconds())
             assertEquals("keep my note", search.notes)
             assertEquals(7L, search.viewerFlags)
             assertEquals(savedChapter, chapterRepository.getChapterById(chapter.id))
-            val history = database.historyQueries.getHistoryByChapterUrlAndMangaId(chapter.url, legacy.id).awaitAsOne()
-            assertEquals(12345L, history.last_read?.time)
-            assertEquals(98L, history.time_read)
-            assertEquals(1, database.mangasQueries.getAllManga().awaitAsList().size)
+            val history = database.historyQueries.getHistoryByMangaId(legacy.id).awaitAsOne()
+            assertEquals(12345L, history.read_at?.toEpochMilliseconds())
+            assertEquals(98L, history.read_duration)
+            assertEquals(1, repository.getMangaBySourceId(123).size)
         }
     }
 
@@ -117,7 +120,7 @@ class EhGalleryIdentityTest {
 
             assertEquals(listOf(legacy.id), first.data.map { it.id })
             assertTrue(second.data.isEmpty())
-            assertEquals(1, database.mangasQueries.getAllManga().awaitAsList().size)
+            assertEquals(1, repository.getMangaBySourceId(123).size)
         }
     }
 
@@ -134,7 +137,7 @@ class EhGalleryIdentityTest {
             assertEquals("/comic/123_abcdef", first.url)
             assertEquals(first.id, repeat.id)
             assertEquals(unrelated.id, repository.getMangaById(unrelated.id).id)
-            assertEquals(2, database.mangasQueries.getAllManga().awaitAsList().size)
+            assertEquals(2, repository.getMangaBySourceId(123).size)
         }
     }
 
@@ -143,7 +146,7 @@ class EhGalleryIdentityTest {
         withDatabase { database ->
             val repository = MangaRepositoryImpl(database)
             val legacy = repository.insertNetworkManga(
-                listOf(manga("https://e-hentai.org/g/123/abcdef/").copy(favorite = true)),
+                listOf(manga("https://e-hentai.org/g/123/abcdef/").copy(favoriteAt = Instant.fromEpochMilliseconds(1))),
             ).single()
             val canonical = repository.insertNetworkManga(listOf(manga("/comic/123_abcdef"))).single()
             val importer = importer(repository)
@@ -153,7 +156,8 @@ class EhGalleryIdentityTest {
 
             assertEquals(999L, otherSource.source)
             assertEquals(canonical.id, repository.getMangaById(canonical.id).id)
-            assertEquals(3, database.mangasQueries.getAllManga().awaitAsList().size)
+            assertEquals(2, repository.getMangaBySourceId(123).size)
+            assertEquals(1, repository.getMangaBySourceId(999).size)
         }
     }
 
@@ -174,12 +178,7 @@ class EhGalleryIdentityTest {
     private suspend fun withDatabase(block: suspend (Database) -> Unit) {
         val driver = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
         try {
-            val database = Database(
-                driver,
-                Chapters.Adapter(MemoColumnAdapter),
-                History.Adapter(DateColumnAdapter),
-                Mangas.Adapter(StringListColumnAdapter, UpdateStrategyColumnAdapter, MemoColumnAdapter),
-            )
+            val database = DatabaseBindings.providesDatabase(driver)
             Database.Schema.create(driver).await()
             block(database)
         } finally {

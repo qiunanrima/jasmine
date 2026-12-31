@@ -24,17 +24,29 @@ class ReaderProgressWriterTest {
             if (written.isEmpty()) releaseFirstWrite.await()
             written += update
         }
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 8))
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 8
+            },
+        )
         runCurrent()
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 9))
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 3))
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 9
+            },
+        )
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 3
+            },
+        )
         writer.close()
         runCurrent()
         assertEquals(emptyList<ChapterUpdate>(), written)
 
         releaseFirstWrite.complete(Unit)
         runCurrent()
-        assertEquals(listOf(8L, 9L, 3L), written.map { it.lastPageRead })
+        assertEquals(listOf(8, 9, 3), written.map { it.lastPageRead })
     }
 
     @Test
@@ -42,11 +54,20 @@ class ReaderProgressWriterTest {
         val completed = CompletableDeferred<Unit>()
         val events = mutableListOf<String>()
         val writer = ReaderProgressWriter(this) { events += "write ${it.id}:${it.lastPageRead}" }
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 10, read = true)) {
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 10
+                read = true
+            },
+        ) {
             completed.await()
             events += "complete 1"
         }
-        writer.enqueue(ChapterUpdate(id = 2, lastPageRead = 0))
+        writer.enqueue(
+            ChapterUpdate(2) {
+                lastPageRead = 0
+            },
+        )
         writer.close()
         runCurrent()
         assertEquals(listOf("write 1:10"), events)
@@ -60,20 +81,28 @@ class ReaderProgressWriterTest {
     fun `closing the reader drains accepted selections after scope cancellation`() = runTest {
         val scope = CoroutineScope(coroutineContext + Job())
         val release = CompletableDeferred<Unit>()
-        val written = mutableListOf<Long?>()
+        val written = mutableListOf<Int?>()
         val writer = ReaderProgressWriter(scope) { update ->
             release.await()
             written += update.lastPageRead
         }
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 4))
-        writer.enqueue(ChapterUpdate(id = 1, lastPageRead = 2))
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 4
+            },
+        )
+        writer.enqueue(
+            ChapterUpdate(1) {
+                lastPageRead = 2
+            },
+        )
         runCurrent()
         writer.close()
         scope.cancel()
         release.complete(Unit)
         runCurrent()
 
-        assertEquals(listOf(4L, 2L), written)
+        assertEquals(listOf(4, 2), written)
     }
 
     @Test
@@ -83,7 +112,11 @@ class ReaderProgressWriterTest {
         val paused = linkedSetOf(1L, 2L, 3L)
         var restored: List<Long>? = null
         val writer = ReaderProgressWriter(scope) { releaseWrite.await() }
-        writer.enqueue(ChapterUpdate(id = 1, read = true)) { paused.remove(1) }
+        writer.enqueue(
+            ChapterUpdate(1) {
+                read = true
+            },
+        ) { paused.remove(1) }
         writer.close { restored = paused.toList() }
         scope.cancel()
         runCurrent()
@@ -110,7 +143,10 @@ class ReaderProgressWriterTest {
         var completed = false
         var restored: List<Long>? = null
         val writer = ReaderProgressWriter(scope) { updateChapter.awaitOrThrow(it) }
-        val update = ChapterUpdate(id = 1, read = true, lastPageRead = 17)
+        val update = ChapterUpdate(1) {
+            read = true
+            lastPageRead = 17
+        }
         writer.enqueue(update) {
             completed = true
             paused.remove(update.id)
@@ -142,7 +178,11 @@ class ReaderProgressWriterTest {
         )
         val writer = ReaderProgressWriter(this) { updateChapter.awaitOrThrow(it) }
         for (id in listOf(1L, 2L)) {
-            writer.enqueue(ChapterUpdate(id = id, read = true)) {
+            writer.enqueue(
+                ChapterUpdate(id) {
+                    read = true
+                },
+            ) {
                 completed += id
                 paused.remove(id)
             }
@@ -166,7 +206,9 @@ class ReaderProgressWriterTest {
             throw IllegalStateException("database write failed")
         } as ChapterRepository
         val updateChapter = UpdateChapter(repository)
-        val update = ChapterUpdate(id = 1, read = true)
+        val update = ChapterUpdate(1) {
+            read = true
+        }
 
         updateChapter.await(update)
         updateChapter.awaitAll(listOf(update))

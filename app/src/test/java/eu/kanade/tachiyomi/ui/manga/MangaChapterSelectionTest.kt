@@ -116,12 +116,12 @@ class MangaChapterSelectionTest {
     private fun item(id: Long, read: Boolean = false) = ChapterList.Item(
         chapter = Chapter.create().copy(id = id, mangaId = 100, sourceOrder = id, read = read),
         downloadState = Download.State.NOT_DOWNLOADED,
-        downloadProgress = 0,
     )
 
     private fun state(chapters: List<ChapterList.Item>) = MangaViewModel.State.Success(
         manga = Manga.create().copy(id = 100, source = 123, chapterFlags = Manga.CHAPTER_SHOW_UNREAD),
         source = mockk(),
+        sourceName = "Test",
         isFromSource = false,
         chapters = chapters,
         availableScanlators = emptySet(),

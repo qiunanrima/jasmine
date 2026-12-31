@@ -65,7 +65,7 @@ class DelayedTrackingStoreTest {
         values shouldBe emptyMap()
     }
 
-    private fun track() = Track(42, 1, 2, 3, 77, "Title", 5.0, 30, 1, 0.0, "https://example.test/3", 0, 0, false)
+    private fun track() = Track(42, 1, 2, 3, 77, "Title", 5.0, 30, 1, 0.0, "https://example.test/3", null, null, false)
 
     private fun fixture(values: MutableMap<String, Any> = mutableMapOf()): DelayedTrackingStore {
         val editor = mockk<SharedPreferences.Editor>(relaxed = true)

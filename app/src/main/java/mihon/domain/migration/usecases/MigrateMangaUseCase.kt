@@ -58,7 +58,7 @@ class MigrateMangaUseCase(
             require(current.id != target.id) { "Migration target must differ from the original manga" }
             val targetSource = checkNotNull(sourceManager.get(target.source)) { "Migration source is unavailable" }
             val flags = sourcePreferences.migrationFlags.get()
-            updateMangaFromRemote(target, fetchChapters = true).getOrThrow()
+            val _ = updateMangaFromRemote(target, updateChapters = true).getOrThrow()
             currentCoroutineContext().ensureActive()
 
             // Update chapters read, bookmark and dateFetch
@@ -70,28 +70,23 @@ class MigrateMangaUseCase(
                     .filter { it.read }
                     .maxOfOrNull { it.chapterNumber }
 
-                val fetchDateUpdates = mutableListOf<ChapterUpdate>()
                 val progressUpdates = mangaChapters.mapNotNull { chapter ->
                     if (!chapter.isRecognizedNumber) return@mapNotNull null
                     val previous = prevMangaChapters
                         .find { it.isRecognizedNumber && it.chapterNumber == chapter.chapterNumber }
-                    if (previous != null && previous.dateFetch != chapter.dateFetch) {
-                        fetchDateUpdates += ChapterUpdate(id = chapter.id, dateFetch = previous.dateFetch)
-                    }
                     val markRead = maxChapterRead != null && chapter.chapterNumber <= maxChapterRead
-                    if (previous?.bookmark != true && !markRead) return@mapNotNull null
+                    if (previous == null && !markRead) return@mapNotNull null
 
-                    // Positive flags merge with current database state. Never write a target
-                    // snapshot's page, memo, version or false flags over a concurrent reader edit.
-                    ChapterUpdate(
-                        id = chapter.id,
-                        bookmark = true.takeIf { previous?.bookmark == true },
-                        read = true.takeIf { markRead },
-                    )
+                    // Merge into the latest target in the repository transaction.
+                    ChapterUpdate(chapter.id) {
+                        previous?.let {
+                            dateFetch = it.dateFetch
+                            if (it.bookmark) bookmark = true
+                        }
+                        if (markRead) read = true
+                    }
                 }
-                // Progress is combined with the latest target inside the repository transaction.
                 chapterRepository.mergeProgress(progressUpdates)
-                if (fetchDateUpdates.isNotEmpty()) chapterRepository.updateAll(fetchDateUpdates)
             }
 
             // Update categories
@@ -118,7 +113,7 @@ class MigrateMangaUseCase(
                 }
             }
                 .takeIf { it.isNotEmpty() }
-                ?.let { trackRepository.insertAll(it) }
+                ?.let { trackRepository.upsertAll(it) }
 
             // Update custom cover (recheck if custom cover exists)
             if (MigrationFlag.CUSTOM_COVER in flags && current.hasCustomCover(coverCache)) {
@@ -127,20 +122,16 @@ class MigrateMangaUseCase(
                 }
             }
 
-            val currentMangaUpdate = MangaUpdate(
-                id = current.id,
-                favorite = false,
-                dateAdded = 0,
-            )
+            val currentMangaUpdate = MangaUpdate(current.id) {
+                favoriteAt = null
+            }
                 .takeIf { replace }
-            val targetMangaUpdate = MangaUpdate(
-                id = target.id,
-                favorite = true,
-                chapterFlags = current.chapterFlags,
-                viewerFlags = current.viewerFlags,
-                dateAdded = if (replace) current.dateAdded else Clock.System.now().toEpochMilliseconds(),
-                notes = if (MigrationFlag.NOTES in flags) current.notes else null,
-            )
+            val targetMangaUpdate = MangaUpdate(target.id) {
+                favoriteAt = current.favoriteAt?.takeIf { replace } ?: Clock.System.now()
+                chapterFlags = current.chapterFlags
+                viewerFlags = current.viewerFlags
+                if (MigrationFlag.NOTES in flags) notes = current.notes
+            }
 
             // Commit both library entries together, after all target data is prepared.
             currentCoroutineContext().ensureActive()

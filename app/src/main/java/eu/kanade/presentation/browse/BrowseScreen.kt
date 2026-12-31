@@ -18,6 +18,7 @@ import eu.kanade.tachiyomi.util.system.LocaleHelper
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.TravelExplore
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.source.model.legacyLang
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.ScrollbarLazyColumn
 import tachiyomi.presentation.core.components.material.PullRefresh
@@ -103,7 +104,7 @@ private fun BrowseContent(
         ) {
             items.forEach { (source, result) ->
                 item(key = source.id) {
-                    val lang = LocaleHelper.getLocalizedDisplayName(source.lang)
+                    val lang = LocaleHelper.getLocalizedDisplayName(source.legacyLang)
                     val subtitle = if (lang.isNotBlank()) {
                         "$lang • ${stringResource(MR.strings.popular)}"
                     } else {

@@ -14,7 +14,6 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
@@ -128,16 +127,16 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun `clearing search model closes its executor`() {
-        val model = model { compareBy { it.id } }
-        val dispatcher = SearchViewModel::class.java.getDeclaredField("coroutineDispatcher")
-            .apply { isAccessible = true }.get(model) as ExecutorCoroutineDispatcher
-        store.clear()
-        assertTrue((dispatcher.executor as java.util.concurrent.ExecutorService).isShutdown)
+    fun `no pinned sources still searches all enabled sources by default`() = runBlocking {
+        val manager = mockk<SourceManager> { coEvery { getAll() } returns listOf(source(1L), source(2L)) }
+        val preferences = preferences()
+        every { preferences.disabledSources.get() } returns setOf("1")
+        val model = globalModel(null, preferences, manager)
+        assertEquals(listOf(2L), model.getEnabledSources().map { it.id })
     }
 
     @Test
-    fun `intent source ID composes with pinned language and disabled source filters`() = runBlocking {
+    fun `intent source ID honors pinned and disabled filters independently of the device language`() = runBlocking {
         val first = source(1L)
         val second = source(2L)
         val manager = mockk<SourceManager> { coEvery { getAll() } returns listOf(first, second) }
@@ -153,7 +152,7 @@ class SearchViewModelTest {
         assertTrue(globalModel("2", preferences, manager).getEnabledSources().isEmpty())
         every { preferences.disabledSources.get() } returns emptySet()
         every { preferences.enabledLanguages.get() } returns setOf("other-language")
-        assertTrue(globalModel("2", preferences, manager).getEnabledSources().isEmpty())
+        assertEquals(listOf(2L), globalModel("2", preferences, manager).getEnabledSources().map { it.id })
     }
 
     @Test
@@ -165,10 +164,10 @@ class SearchViewModelTest {
         assertEquals(2, globalModel(null, preferences, manager).getEnabledSources().size)
     }
 
-    private fun source(sourceId: Long): Source = mockk {
+    private fun source(sourceId: Long): Source = mockk(relaxed = true) {
         every { id } returns sourceId
         every { name } returns "Source $sourceId"
-        every { lang } returns "en"
+        every { language } returns "en"
     }
 
     private fun model(comparator: (Map<Source, SearchItemResult>) -> Comparator<Source>): TestSearchViewModel {

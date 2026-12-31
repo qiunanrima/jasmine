@@ -42,6 +42,7 @@ class AndroidCookieJar(
         }
     }
 
+    @IgnorableReturnValue
     fun remove(url: HttpUrl, cookieNames: List<String>? = null, maxAge: Int = -1): Int {
         val manager = manager ?: return 0
         val urlString = url.toString()

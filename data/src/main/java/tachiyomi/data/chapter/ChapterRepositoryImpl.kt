@@ -8,15 +8,21 @@ import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
-import logcat.LogPriority
 import tachiyomi.core.common.util.lang.toLong
-import tachiyomi.core.common.util.system.logcat
 import tachiyomi.data.Database
 import tachiyomi.data.subscribeToList
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.chapter.model.ChapterRemoteUpdate
+import tachiyomi.domain.chapter.model.ChapterStats
+import tachiyomi.domain.chapter.model.ChapterSummary
+import tachiyomi.domain.chapter.model.ChapterThumbnail
 import tachiyomi.domain.chapter.model.ChapterUpdate
+import tachiyomi.domain.chapter.model.ContentAccess
 import tachiyomi.domain.chapter.repository.ChapterRepository
+import tachiyomi.domain.chapter.service.ChapterRecognition
+import kotlin.time.Instant
 
 @Inject
 @SingleIn(AppScope::class)
@@ -24,136 +30,6 @@ import tachiyomi.domain.chapter.repository.ChapterRepository
 class ChapterRepositoryImpl(
     private val database: Database,
 ) : ChapterRepository {
-
-    override suspend fun addAll(chapters: List<Chapter>): List<Chapter> {
-        return try {
-            database.transactionWithResult {
-                insertChapters(chapters)
-            }
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e)
-            emptyList()
-        }
-    }
-
-    private suspend fun insertChapters(chapters: List<Chapter>): List<Chapter> = chapters.map { chapter ->
-        val chapterId = database.chaptersQueries.insertReturningId(
-            chapter.mangaId,
-            chapter.url,
-            chapter.name,
-            chapter.scanlator,
-            chapter.read,
-            chapter.bookmark,
-            chapter.lastPageRead,
-            chapter.chapterNumber,
-            chapter.sourceOrder,
-            chapter.dateFetch,
-            chapter.dateUpload,
-            chapter.version,
-            chapter.memo,
-        ).awaitAsOne()
-        chapter.copy(id = chapterId)
-    }
-
-    override suspend fun syncChapters(
-        chaptersToAdd: List<Chapter>,
-        chapterIdsToDelete: List<Long>,
-        chapterUpdates: List<ChapterUpdate>,
-        markDuplicateAsRead: Boolean,
-    ): List<Chapter> = database.transactionWithResult {
-        // Read state after acquiring the transaction, rather than using the source fetch's snapshot.
-        val currentChapters = chaptersToAdd.map { it.mangaId }.distinct()
-            .flatMap { getChapterByMangaId(it, applyScanlatorFilter = false) }
-        val deletedIds = chapterIdsToDelete.toHashSet()
-        val replacements = currentChapters
-            .filter { it.id in deletedIds && it.isRecognizedNumber }
-            .groupBy { it.mangaId to it.chapterNumber }
-        val readNumbers = currentChapters
-            .filter { it.read && it.isRecognizedNumber }
-            .mapTo(mutableSetOf()) { it.mangaId to it.chapterNumber }
-        // Concurrent source fetches can plan the same addition from the same old snapshot.
-        // Only insert URLs still missing after acquiring the database transaction.
-        val existingByUrl = currentChapters.filterNot { it.id in deletedIds }
-            .associateBy { it.mangaId to it.url }
-        val mergedChapters = chaptersToAdd.distinctBy { it.mangaId to it.url }.map { chapter ->
-            if (!chapter.isRecognizedNumber) return@map chapter
-            val key = chapter.mangaId to chapter.chapterNumber
-            val previous = replacements[key]
-            if (previous.isNullOrEmpty()) {
-                return@map if (markDuplicateAsRead && key in readNumbers) chapter.copy(read = true) else chapter
-            }
-
-            val memo = chapter.memo.toMutableMap()
-            // Preserve all old memo keys; the most recently modified chapter wins conflicts.
-            previous.sortedWith(compareBy<Chapter> { it.lastModifiedAt }.thenBy { it.id })
-                .forEach { memo.putAll(it.memo) }
-            chapter.copy(
-                read = previous.any { it.read },
-                bookmark = previous.any { it.bookmark },
-                lastPageRead = previous.maxOf { it.lastPageRead },
-                version = maxOf(chapter.version, previous.maxOf { it.version }),
-                memo = JsonObject(memo),
-                dateFetch = previous.minOf { it.dateFetch },
-            )
-        }
-        val added = insertChapters(mergedChapters.filterNot { (it.mangaId to it.url) in existingByUrl })
-        mergedChapters.forEach { merged ->
-            val existing = existingByUrl[merged.mangaId to merged.url] ?: return@forEach
-            if (replacements[merged.mangaId to merged.chapterNumber].isNullOrEmpty()) return@forEach
-            // A different writer may already have inserted this URL while the old edition remains.
-            // Keep that row's identity and its current progress as well as the removed edition's state.
-            partialUpdate(
-                ChapterUpdate(
-                    id = existing.id,
-                    read = existing.read || merged.read,
-                    bookmark = existing.bookmark || merged.bookmark,
-                    lastPageRead = maxOf(existing.lastPageRead, merged.lastPageRead),
-                    dateFetch = minOf(existing.dateFetch, merged.dateFetch),
-                    version = maxOf(existing.version, merged.version),
-                    memo = JsonObject(merged.memo + existing.memo),
-                ),
-            )
-        }
-        val targetsByUrl = existingByUrl + added.associateBy { it.mangaId to it.url }
-        val targets = mergedChapters
-            .filter { it.isRecognizedNumber }
-            .distinctBy { it.mangaId to it.chapterNumber }
-        // Assign each removed history to one replacement edition, so total reading time is
-        // preserved even when a source replaces one chapter with multiple editions.
-        targets.forEach { planned ->
-            val target = targetsByUrl.getValue(planned.mangaId to planned.url)
-            val previous = replacements[planned.mangaId to planned.chapterNumber].orEmpty()
-            if (previous.isNotEmpty()) {
-                database.historyQueries.mergeChapterHistory(target.id, previous.map { it.id })
-            }
-        }
-        if (chapterIdsToDelete.isNotEmpty()) {
-            database.chaptersQueries.removeChaptersWithIds(chapterIdsToDelete)
-        }
-        partialUpdate(*chapterUpdates.toTypedArray())
-        added
-    }
-
-    override suspend fun mergeProgress(chapterUpdates: List<ChapterUpdate>) {
-        database.transaction {
-            chapterUpdates.forEach { incoming ->
-                val current = getChapterById(incoming.id) ?: return@forEach
-                val read = current.read || incoming.read == true
-                val bookmark = current.bookmark || incoming.bookmark == true
-                val lastPageRead = maxOf(current.lastPageRead, incoming.lastPageRead ?: current.lastPageRead)
-                if (read != current.read || bookmark != current.bookmark || lastPageRead != current.lastPageRead) {
-                    partialUpdate(
-                        ChapterUpdate(
-                            id = current.id,
-                            read = read.takeIf { it != current.read },
-                            bookmark = bookmark.takeIf { it != current.bookmark },
-                            lastPageRead = lastPageRead.takeIf { it != current.lastPageRead },
-                        ),
-                    )
-                }
-            }
-        }
-    }
 
     override suspend fun update(chapterUpdate: ChapterUpdate) {
         partialUpdate(chapterUpdate)
@@ -163,114 +39,259 @@ class ChapterRepositoryImpl(
         partialUpdate(*chapterUpdates.toTypedArray())
     }
 
-    private suspend fun partialUpdate(vararg chapterUpdates: ChapterUpdate) {
+    override suspend fun mergeProgress(chapterUpdates: List<ChapterUpdate>) {
         database.transaction {
-            chapterUpdates.forEach { chapterUpdate ->
-                database.chaptersQueries.update(
-                    mangaId = chapterUpdate.mangaId,
-                    url = chapterUpdate.url,
-                    name = chapterUpdate.name,
-                    scanlator = chapterUpdate.scanlator,
-                    clearScanlator = chapterUpdate.clearScanlator,
-                    read = chapterUpdate.read,
-                    bookmark = chapterUpdate.bookmark,
-                    lastPageRead = chapterUpdate.lastPageRead,
-                    chapterNumber = chapterUpdate.chapterNumber,
-                    sourceOrder = chapterUpdate.sourceOrder,
-                    dateFetch = chapterUpdate.dateFetch,
-                    dateUpload = chapterUpdate.dateUpload,
-                    chapterId = chapterUpdate.id,
-                    version = chapterUpdate.version,
-                    isSyncing = 0,
-                    memo = chapterUpdate.memo,
+            chapterUpdates.forEach { update ->
+                val current = getChapterById(update.id) ?: return@forEach
+                database.chapterQueries.update(
+                    userRead = current.read || update.read == true,
+                    userBookmark = current.bookmark || update.bookmark == true,
+                    userLastPageRead = maxOf(current.lastPageRead, update.lastPageRead ?: 0),
+                    stateDateFetch = update.dateFetch?.let { minOf(it, current.dateFetch) },
+                    id = current.id,
                 )
             }
         }
     }
 
-    override suspend fun removeChaptersWithIds(chapterIds: List<Long>) {
-        try {
-            database.chaptersQueries.removeChaptersWithIds(chapterIds)
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e)
+    override suspend fun updateFromRemote(
+        removedIds: List<Long>,
+        added: List<Chapter>,
+        updated: List<ChapterRemoteUpdate>,
+        markDuplicateAsRead: Boolean,
+    ): List<Chapter> {
+        return database.transactionWithResult {
+            // Read progress inside the transaction: a reader may have advanced since the network fetch.
+            val removed = removedIds.toHashSet()
+            val current = if (added.isEmpty() || (removed.isEmpty() && !markDuplicateAsRead)) {
+                emptyList()
+            } else {
+                getChaptersByMangaIds(added.map { it.mangaId }.distinct()).values.flatten()
+                    .filter { it.isRecognizedNumber }
+            }
+            val previous = current.filter { it.id in removed }.groupBy { it.mangaId to it.chapterNumber }
+            val readNumbers = if (markDuplicateAsRead) {
+                current.filter { it.read }.mapTo(mutableSetOf()) { it.mangaId to it.chapterNumber }
+            } else {
+                emptySet()
+            }
+            val transferred = mutableSetOf<Pair<Long, Double>>()
+            val stored = added.mapNotNull { incoming ->
+                val key = incoming.mangaId to incoming.chapterNumber
+                val old = previous[key].orEmpty()
+                val chapter = if (old.isEmpty()) {
+                    if (key in readNumbers) incoming.copy(read = true) else incoming
+                } else {
+                    incoming.copy(
+                        read = old.any { it.read },
+                        bookmark = old.any { it.bookmark },
+                        lastPageRead = old.maxOf { it.lastPageRead },
+                        dateFetch = old.minOf { it.dateFetch },
+                        memo = JsonObject(incoming.memo + old.sortedBy { it.id }.flatMap { it.memo.toList() }),
+                    )
+                }
+                val chapterId = database.chapterQueries.insertReturningId(
+                    mangaId = chapter.mangaId,
+                    remoteUrl = chapter.url,
+                    remoteName = chapter.name,
+                    remoteScanlators = chapter.scanlators,
+                    remoteVolume = chapter.volume,
+                    remoteNumber = chapter.number,
+                    remoteLanguage = chapter.language,
+                    remoteContentAccess = chapter.contentAccess.code.toLong(),
+                    remoteUnlockAt = (chapter.contentAccess as? ContentAccess.Scheduled)?.unlockAt,
+                    remoteNote = chapter.note,
+                    remoteThumbnail = chapter.thumbnail,
+                    remoteStats = chapter.stats,
+                    remoteHasMusic = chapter.hasMusic,
+                    userRead = chapter.read,
+                    userBookmark = chapter.bookmark,
+                    userLastPageRead = chapter.lastPageRead,
+                    remoteOrder = chapter.sourceOrder,
+                    stateDateFetch = chapter.dateFetch,
+                    remoteDateUpload = chapter.dateUpload,
+                    remoteMemo = chapter.memo,
+                )
+                    .awaitAsOneOrNull()
+                if (old.isNotEmpty()) {
+                    val targetId = chapterId ?: run {
+                        // A concurrent sync inserted this URL. Retain its progress and stable identity.
+                        val target = checkNotNull(getChapterByUrlAndMangaId(chapter.url, chapter.mangaId))
+                        database.chapterQueries.updateFromBackup(
+                            id = target.id,
+                            userRead = target.read || chapter.read,
+                            userBookmark = target.bookmark || chapter.bookmark,
+                            userLastPageRead = maxOf(target.lastPageRead, chapter.lastPageRead),
+                            remoteMemo = JsonObject(chapter.memo + target.memo),
+                        )
+                        if (chapter.dateFetch < target.dateFetch) {
+                            database.chapterQueries.update(
+                                id = target.id,
+                                stateDateFetch = chapter.dateFetch,
+                                userRead = null,
+                                userBookmark = null,
+                                userLastPageRead = null,
+                            )
+                        }
+                        target.id
+                    }
+                    // A split edition must not duplicate the time spent reading the original.
+                    if (transferred.add(key)) {
+                        database.historyQueries.mergeChapterHistory(chapter.mangaId, targetId, old.map { it.id })
+                    }
+                }
+                chapterId?.let { chapter.copy(id = it) }
+            }
+            if (removedIds.isNotEmpty()) {
+                database.chapterQueries.removeChaptersWithIds(removedIds)
+            }
+            updated.forEach { chapterUpdate ->
+                database.chapterQueries.updateRemote(
+                    remoteName = chapterUpdate.name,
+                    remoteScanlators = chapterUpdate.scanlators,
+                    remoteVolume = chapterUpdate.volume,
+                    remoteNumber = chapterUpdate.number,
+                    remoteLanguage = chapterUpdate.language,
+                    remoteContentAccess = chapterUpdate.contentAccess.code.toLong(),
+                    remoteUnlockAt = (chapterUpdate.contentAccess as? ContentAccess.Scheduled)?.unlockAt,
+                    remoteNote = chapterUpdate.note,
+                    remoteThumbnail = chapterUpdate.thumbnail,
+                    remoteStats = chapterUpdate.stats,
+                    remoteHasMusic = chapterUpdate.hasMusic,
+                    remoteOrder = chapterUpdate.sourceOrder,
+                    remoteDateUpload = chapterUpdate.dateUpload,
+                    id = chapterUpdate.id,
+                    remoteMemo = chapterUpdate.memo,
+                )
+            }
+            stored
+        }
+    }
+
+    private suspend fun partialUpdate(vararg chapterUpdates: ChapterUpdate) {
+        database.transaction {
+            chapterUpdates.forEach { chapterUpdate ->
+                database.chapterQueries.update(
+                    userRead = chapterUpdate.read,
+                    userBookmark = chapterUpdate.bookmark,
+                    userLastPageRead = chapterUpdate.lastPageRead,
+                    stateDateFetch = chapterUpdate.dateFetch,
+                    id = chapterUpdate.id,
+                )
+            }
         }
     }
 
     override suspend fun getChapterByMangaId(mangaId: Long, applyScanlatorFilter: Boolean): List<Chapter> {
-        return database.chaptersQueries
-            .getChaptersByMangaId(mangaId, applyScanlatorFilter.toLong(), ::mapChapter)
+        return database.chapterQueries
+            .getChaptersByMangaId(
+                mangaId = mangaId,
+                applyScanlatorFilter = applyScanlatorFilter.toLong(),
+                mapper = ::mapChapter,
+            )
             .awaitAsList()
+    }
+
+    override suspend fun getChaptersByMangaIds(mangaIds: List<Long>): Map<Long, List<Chapter>> {
+        return database.chapterQueries
+            .getChaptersByMangaIds(mangaIds, ::mapChapter)
+            .awaitAsList()
+            .groupBy { it.mangaId }
+    }
+
+    override suspend fun getChapterSummaryByMangaId(mangaId: Long): ChapterSummary {
+        return database.chapterQueries
+            .getChapterSummaryByMangaId(mangaId) { total, latestChapterNumber ->
+                ChapterSummary(chapterCount = total, latestChapterNumber = latestChapterNumber)
+            }
+            .awaitAsOne()
     }
 
     override suspend fun getScanlatorsByMangaId(mangaId: Long): List<String> {
-        return database.chaptersQueries
-            .getScanlatorsByMangaId(mangaId) { it.orEmpty() }
+        return database.chapterQueries
+            .getScanlatorsByMangaId(mangaId)
             .awaitAsList()
+            .flatMap { it.ifEmpty { listOf("") } }
+            .distinct()
     }
 
     override fun getScanlatorsByMangaIdAsFlow(mangaId: Long): Flow<List<String>> {
-        return database.chaptersQueries
-            .getScanlatorsByMangaId(mangaId) { it.orEmpty() }
+        return database.chapterQueries
+            .getScanlatorsByMangaId(mangaId)
             .subscribeToList()
+            .map { scanlators -> scanlators.flatMap { it.ifEmpty { listOf("") } }.distinct() }
     }
 
     override suspend fun getBookmarkedChaptersByMangaId(mangaId: Long): List<Chapter> {
-        return database.chaptersQueries
+        return database.chapterQueries
             .getBookmarkedChaptersByMangaId(mangaId, ::mapChapter)
             .awaitAsList()
     }
 
     override suspend fun getChapterById(id: Long): Chapter? {
-        return database.chaptersQueries
+        return database.chapterQueries
             .getChapterById(id, ::mapChapter)
             .awaitAsOneOrNull()
     }
 
     override suspend fun getChapterByMangaIdAsFlow(mangaId: Long, applyScanlatorFilter: Boolean): Flow<List<Chapter>> {
-        return database.chaptersQueries
-            .getChaptersByMangaId(mangaId, applyScanlatorFilter.toLong(), ::mapChapter)
+        return database.chapterQueries
+            .getChaptersByMangaId(
+                mangaId = mangaId,
+                applyScanlatorFilter = applyScanlatorFilter.toLong(),
+                mapper = ::mapChapter,
+            )
             .subscribeToList()
     }
 
     override suspend fun getChapterByUrlAndMangaId(url: String, mangaId: Long): Chapter? {
-        return database.chaptersQueries
-            .getChapterByUrlAndMangaId(url, mangaId, ::mapChapter)
+        return database.chapterQueries
+            .getChapterByUrlAndMangaId(mangaId = mangaId, remoteUrl = url, mapper = ::mapChapter)
             .awaitAsOneOrNull()
     }
 
-    @Suppress("UNUSED_PARAMETER")
     private fun mapChapter(
         id: Long,
         mangaId: Long,
-        url: String,
-        name: String,
-        scanlator: String?,
-        read: Boolean,
-        bookmark: Boolean,
-        lastPageRead: Long,
-        chapterNumber: Double,
-        sourceOrder: Long,
-        dateFetch: Long,
-        dateUpload: Long,
-        lastModifiedAt: Long,
-        version: Long,
-        isSyncing: Long,
-        memo: JsonObject,
+        remoteUrl: String,
+        remoteName: String,
+        remoteScanlators: List<String>,
+        remoteVolume: String?,
+        remoteNumber: String?,
+        remoteDateUpload: Instant?,
+        remoteOrder: Long,
+        remoteMemo: JsonObject,
+        remoteLanguage: String?,
+        remoteContentAccess: Long,
+        remoteUnlockAt: Instant?,
+        remoteNote: String?,
+        remoteThumbnail: ChapterThumbnail?,
+        remoteStats: ChapterStats,
+        remoteHasMusic: Boolean,
+        userRead: Boolean,
+        userBookmark: Boolean,
+        userLastPageRead: Int,
+        stateDateFetch: Instant,
     ): Chapter = Chapter(
         id = id,
         mangaId = mangaId,
-        read = read,
-        bookmark = bookmark,
-        lastPageRead = lastPageRead,
-        dateFetch = dateFetch,
-        sourceOrder = sourceOrder,
-        url = url,
-        name = name,
-        dateUpload = dateUpload,
-        chapterNumber = chapterNumber,
-        scanlator = scanlator,
-        lastModifiedAt = lastModifiedAt,
-        version = version,
-        memo = memo,
+        read = userRead,
+        bookmark = userBookmark,
+        lastPageRead = userLastPageRead,
+        dateFetch = stateDateFetch,
+        sourceOrder = remoteOrder,
+        url = remoteUrl,
+        name = remoteName,
+        dateUpload = remoteDateUpload,
+        volume = remoteVolume,
+        number = remoteNumber,
+        scanlators = remoteScanlators,
+        language = remoteLanguage,
+        contentAccess = ContentAccess.of(remoteContentAccess.toInt(), remoteUnlockAt),
+        note = remoteNote,
+        thumbnail = remoteThumbnail,
+        stats = remoteStats,
+        hasMusic = remoteHasMusic,
+        memo = remoteMemo,
     )
 }

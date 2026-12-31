@@ -13,6 +13,7 @@ import dev.zacsweers.metrox.viewmodel.ViewModelKey
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SearchItemResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -25,9 +26,9 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.domain.manga.model.toDomainManga
-import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
@@ -54,12 +55,11 @@ class BrowseViewModel(
     init {
         loadPopularManga()
 
-        viewModelScope.launchIO {
+        viewModelScope.launch(Dispatchers.IO) {
             combine(
                 sourcePreferences.disabledSources.changes(),
                 sourcePreferences.pinnedSources.changes(),
-                sourcePreferences.enabledLanguages.changes(),
-            ) { _, _, _ -> }
+            ) { _, _ -> }
                 .drop(1)
                 .collectLatest {
                     loadPopularManga()
@@ -82,14 +82,12 @@ class BrowseViewModel(
     private suspend fun getEnabledSources(): List<Source> {
         val disabledSources = sourcePreferences.disabledSources.get()
         val pinnedSources = sourcePreferences.pinnedSources.get()
-        val enabledLanguages = sourcePreferences.enabledLanguages.get()
 
         val allCatalogueSources = sourceManager.getAll()
             .filterNot { it.isLocal() }
 
         val filtered = allCatalogueSources.filter {
-            (it.lang in enabledLanguages || enabledLanguages.isEmpty()) &&
-                "${it.id}" !in disabledSources
+            "${it.id}" !in disabledSources
         }
 
         val sourcesToUse = if (filtered.isNotEmpty()) {
@@ -108,7 +106,7 @@ class BrowseViewModel(
 
     fun loadPopularManga(isRefresh: Boolean = false) {
         loadJob?.cancel()
-        loadJob = viewModelScope.launchIO {
+        loadJob = viewModelScope.launch(Dispatchers.IO) {
             val sources = getEnabledSources()
 
             if (sources.isEmpty()) {
@@ -119,7 +117,7 @@ class BrowseViewModel(
                         items = emptyMap(),
                     )
                 }
-                return@launchIO
+                return@launch
             }
 
             _state.update { currentState ->
@@ -181,7 +179,6 @@ class BrowseViewModel(
     }
 
     override fun onCleared() {
-        super.onCleared()
         coroutineDispatcher.close()
     }
 

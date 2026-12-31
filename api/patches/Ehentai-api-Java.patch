@@ -570,10 +570,24 @@ index a36c5fcdbc500ad8ad9792b6954ba8b9aee7d221..f3169ca066bc73ddc5c4b9693a637d64
      }
  }
 diff --git a/src/main/kotlin/com/ehapi/EhClient.kt b/src/main/kotlin/com/ehapi/EhClient.kt
-index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d8403140047445900fafc 100644
+index dfccf5097a6f57127af5d2dd92d2fd904046138a..61ea3752b08dd21c4d124b66decbb48c3b6a283c 100644
 --- a/src/main/kotlin/com/ehapi/EhClient.kt
 +++ b/src/main/kotlin/com/ehapi/EhClient.kt
-@@ -55,14 +55,30 @@ class EhClient @JvmOverloads constructor(
+@@ -25,11 +25,13 @@ import okhttp3.RequestBody
+ import okhttp3.RequestBody.Companion.toRequestBody
+ import okhttp3.Response
+ import okhttp3.logging.HttpLoggingInterceptor
++import java.io.EOFException
+ import java.io.File
+ import java.io.IOException
+ import java.lang.reflect.Type
+ import java.util.concurrent.CompletableFuture
+ import java.util.regex.Pattern
++import javax.net.ssl.SSLHandshakeException
+ 
+ /**
+  * E-Hentai API 的线程安全 REST 与官方接口客户端。
+@@ -55,14 +57,30 @@ class EhClient @JvmOverloads constructor(
      var config: EhConfig = config
          private set
  
@@ -606,7 +620,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
  
      @Volatile
      private var httpClient: OkHttpClient = buildHttpClient(config, baseClient)
-@@ -85,8 +101,11 @@ class EhClient @JvmOverloads constructor(
+@@ -85,8 +103,11 @@ class EhClient @JvmOverloads constructor(
      /** 替换当前配置并重新初始化 HTTP 传输层。 / Updates configuration. */
      fun updateConfig(newConfig: EhConfig) {
          this.config = newConfig
@@ -619,7 +633,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
      }
  
      /** 更新 Cookie 凭据。 / Updates cookie. */
-@@ -100,8 +119,13 @@ class EhClient @JvmOverloads constructor(
+@@ -100,8 +121,13 @@ class EhClient @JvmOverloads constructor(
       */
      fun getEffectiveBaseUrl(): String {
          val base = config.normalizedBaseUrl()
@@ -635,7 +649,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
          if (base.contains("exhentai.org") && !hasIgneous) {
              return "https://e-hentai.org/"
          }
-@@ -110,6 +134,20 @@ class EhClient @JvmOverloads constructor(
+@@ -110,6 +136,20 @@ class EhClient @JvmOverloads constructor(
  
      private fun buildHttpClient(cfg: EhConfig, base: OkHttpClient? = null): OkHttpClient {
          val builder = base?.newBuilder() ?: OkHttpClient.Builder()
@@ -656,7 +670,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
          if (cfg.dnsIps.isNotEmpty()) {
              builder.dns(EhNetworking.dns(cfg.dnsIps))
          }
-@@ -153,10 +191,10 @@ class EhClient @JvmOverloads constructor(
+@@ -153,14 +193,31 @@ class EhClient @JvmOverloads constructor(
              // 5. Cookie: 直连模式下自动追加 nw=1 绕过警告，并合并用户 Cookie
              val customCookie = this.cookie
              val existingCookie = original.header(EhConstants.HEADER_COOKIE)
@@ -670,7 +684,29 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
                  reqBuilder.header(EhConstants.HEADER_COOKIE, customCookie)
              }
  
-@@ -205,14 +243,19 @@ class EhClient @JvmOverloads constructor(
+-            chain.proceed(reqBuilder.build())
++            val request = reqBuilder.build()
++            try {
++                chain.proceed(request)
++            } catch (failure: SSLHandshakeException) {
++                // The public image CDN sometimes closes the handshake before it receives the GET.
++                // Use the same URL and trust policy once more, never replay a site or credentialed request.
++                val url = request.url
++                if (failure.cause !is EOFException || chain.call().isCanceled() ||
++                    base?.retryOnConnectionFailure == false || request.method != "GET" ||
++                    !url.isHttps || url.port != 443 || (host != "ehgt.org" && !host.endsWith(".ehgt.org")) ||
++                    url.username.isNotEmpty() || url.password.isNotEmpty() ||
++                    request.header("Authorization") != null || request.header("Proxy-Authorization") != null ||
++                    request.header("Cookie") != null
++                ) {
++                    throw failure
++                }
++                chain.proceed(request)
++            }
+         }
+ 
+         return builder.build()
+@@ -205,14 +262,19 @@ class EhClient @JvmOverloads constructor(
          customParser: ((String) -> T)? = null,
      ): CompletableFuture<EhResult<T>> {
          val future = CompletableFuture<EhResult<T>>()
@@ -693,7 +729,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
              }
          })
          return future
-@@ -225,7 +268,11 @@ class EhClient @JvmOverloads constructor(
+@@ -225,7 +287,11 @@ class EhClient @JvmOverloads constructor(
      ): EhResult<T> {
          response.use { resp ->
              val code = resp.code
@@ -706,7 +742,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
  
              if (!resp.isSuccessful) {
                  var errorMsg: String? = null
-@@ -276,7 +323,7 @@ class EhClient @JvmOverloads constructor(
+@@ -276,7 +342,7 @@ class EhClient @JvmOverloads constructor(
          }
      }
  
@@ -715,7 +751,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
          val element = JsonParser.parseString(body)
          if (element.isJsonObject) {
              val obj = element.asJsonObject
-@@ -325,24 +372,48 @@ class EhClient @JvmOverloads constructor(
+@@ -325,24 +391,48 @@ class EhClient @JvmOverloads constructor(
          return executeRequest(request, EhSearchResponse::class.java)
      }
  
@@ -778,7 +814,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
          }
      }
  
-@@ -395,6 +466,7 @@ class EhClient @JvmOverloads constructor(
+@@ -395,6 +485,7 @@ class EhClient @JvmOverloads constructor(
              detail.tags = meta.tags ?: emptyList()
              return EhResult.success(detail)
          }
@@ -786,7 +822,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
  
          // 2. 回退到直接抓取画廊页面
          val detailUrl = "${getEffectiveBaseUrl()}g/$gid/$token/"
-@@ -432,13 +504,36 @@ class EhClient @JvmOverloads constructor(
+@@ -432,13 +523,36 @@ class EhClient @JvmOverloads constructor(
          val parsed = parseComicId(comicId)
              ?: return EhResult.failure(message = "Invalid comicId format: $comicId (expected gid_token)")
          val (gid, token) = parsed
@@ -829,7 +865,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
      }
  
      /**
-@@ -448,9 +543,14 @@ class EhClient @JvmOverloads constructor(
+@@ -448,9 +562,14 @@ class EhClient @JvmOverloads constructor(
       */
      fun resolveViewerImage(viewerUrl: String): EhResult<String> {
          val request = Request.Builder().url(viewerUrl).get().build()
@@ -847,7 +883,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
          }
      }
  
-@@ -562,7 +662,7 @@ class EhClient @JvmOverloads constructor(
+@@ -562,7 +681,7 @@ class EhClient @JvmOverloads constructor(
          val listRes = getGalleryMetadataList(listOf(gid to token))
          return when (listRes) {
              is EhResult.Success -> {
@@ -856,7 +892,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
                  if (item != null) {
                      EhResult.success(item, listRes.httpCode)
                  } else {
-@@ -580,25 +680,43 @@ class EhClient @JvmOverloads constructor(
+@@ -580,25 +699,43 @@ class EhClient @JvmOverloads constructor(
       * @param gidList 画廊 gid 与 token 对列表
       */
      fun getGalleryMetadataList(gidList: List<Pair<Long, String>>): EhResult<List<EhGalleryMetadata>> {
@@ -910,7 +946,7 @@ index dfccf5097a6f57127af5d2dd92d2fd904046138a..7316cd796b13f1d14c1d840314004744
      }
  
      /**
-@@ -628,6 +746,7 @@ class EhClient @JvmOverloads constructor(
+@@ -628,6 +765,7 @@ class EhClient @JvmOverloads constructor(
      }
  
      companion object {
@@ -1628,12 +1664,118 @@ index 0000000000000000000000000000000000000000..09055916768afe044c5a7e245b5d2adb
 +        assertEquals("https://exhentai.org/", client.getEffectiveBaseUrl())
 +    }
 +}
+diff --git a/src/test/kotlin/com/ehapi/EhCoverRetryTest.kt b/src/test/kotlin/com/ehapi/EhCoverRetryTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..7889209fe57878a58385298da61f29688776db87
+--- /dev/null
++++ b/src/test/kotlin/com/ehapi/EhCoverRetryTest.kt
+@@ -0,0 +1,100 @@
++package com.ehapi
++
++import okhttp3.Interceptor
++import okhttp3.OkHttpClient
++import okhttp3.Protocol
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import okhttp3.Response
++import okhttp3.ResponseBody.Companion.toResponseBody
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertSame
++import org.junit.jupiter.api.Assertions.assertThrows
++import org.junit.jupiter.api.Test
++import java.io.EOFException
++import java.security.cert.CertificateException
++import javax.net.ssl.SSLHandshakeException
++
++class EhCoverRetryTest {
++    private val cover = Request.Builder().url("https://ehgt.org/a/cover.webp").build()
++
++    private fun client(retry: Boolean = true, transport: Interceptor): OkHttpClient {
++        val base = OkHttpClient.Builder().retryOnConnectionFailure(retry).build()
++        return EhClient(baseClient = base).rawHttpClient.newBuilder().addInterceptor(transport).build()
++    }
++
++    private fun closed() = SSLHandshakeException("connection closed").apply { initCause(EOFException()) }
++
++    private fun response(request: Request, status: Int) = Response.Builder()
++        .protocol(Protocol.HTTP_1_1).request(request).code(status).message("test")
++        .body("fixture".toResponseBody()).build()
++
++    @Test
++    fun `a dropped cover handshake retries the same public GET once`() {
++        val requests = mutableListOf<Request>()
++        val http = client { chain ->
++            requests += chain.request()
++            if (requests.size == 1) throw closed()
++            response(chain.request(), 200)
++        }
++        http.newCall(cover).execute().use { assertEquals(200, it.code) }
++        assertEquals(2, requests.size)
++        assertEquals(cover.url, requests.first().url)
++        assertSame(requests.first(), requests.last())
++    }
++
++    @Test
++    fun `a repeated disconnect stops after one retry`() {
++        var attempts = 0
++        val http = client {
++            attempts++
++            throw closed()
++        }
++        assertThrows(SSLHandshakeException::class.java) { http.newCall(cover).execute().close() }
++        assertEquals(2, attempts)
++    }
++
++    @Test
++    fun `write requests credentials lookalikes cancellation and certificate failures are never retried`() {
++        fun verifySingleAttempt(
++            request: Request,
++            cause: SSLHandshakeException = closed(),
++            retry: Boolean = true,
++            cancel: Boolean = false,
++        ) {
++            var attempts = 0
++            val http = client(retry) { chain ->
++                attempts++
++                if (cancel) chain.call().cancel()
++                throw cause
++            }
++            assertThrows(SSLHandshakeException::class.java) { http.newCall(request).execute().close() }
++            assertEquals(1, attempts)
++        }
++
++        verifySingleAttempt(cover.newBuilder().url("https://fakeehgt.org/image").build())
++        verifySingleAttempt(cover.newBuilder().url("https://ehgt.org.invalid/image").build())
++        verifySingleAttempt(cover.newBuilder().url("https://fixture:fixture@ehgt.org/image").build())
++        verifySingleAttempt(cover.newBuilder().url("https://ehgt.org:8443/image").build())
++        verifySingleAttempt(cover.newBuilder().url("http://ehgt.org/image").build())
++        verifySingleAttempt(cover.newBuilder().url("https://e-hentai.org/").build())
++        verifySingleAttempt(cover.newBuilder().post("".toRequestBody()).build())
++        for (header in listOf("Authorization", "Proxy-Authorization", "Cookie")) {
++            verifySingleAttempt(cover.newBuilder().header(header, "fixture").build())
++        }
++        verifySingleAttempt(cover, SSLHandshakeException("untrusted").apply { initCause(CertificateException()) })
++        verifySingleAttempt(cover, retry = false)
++        verifySingleAttempt(cover, cancel = true)
++    }
++
++    @Test
++    fun `HTTP throttling is returned without replay`() {
++        var attempts = 0
++        val http = client { chain ->
++            attempts++
++            response(chain.request(), 429)
++        }
++        http.newCall(cover).execute().use { assertEquals(429, it.code) }
++        assertEquals(1, attempts)
++    }
++}
 diff --git a/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt b/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..9f340eb34f728c42ee4bda53950533f76b5cb22c
+index 0000000000000000000000000000000000000000..b0d4e879b18e3817f333cdb079e2f2a640245632
 --- /dev/null
 +++ b/src/test/kotlin/com/ehapi/EhDownloadCompatibilityTest.kt
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,184 @@
 +package com.ehapi
 +
 +import com.ehapi.objects.EhImageItem
@@ -1642,6 +1784,7 @@ index 0000000000000000000000000000000000000000..9f340eb34f728c42ee4bda53950533f7
 +import mockwebserver3.RecordedRequest
 +import okhttp3.OkHttpClient
 +import okio.Buffer
++import org.junit.jupiter.api.AfterEach
 +import org.junit.jupiter.api.Assertions.*
 +import org.junit.jupiter.api.Test
 +import org.junit.jupiter.api.io.TempDir
@@ -1652,10 +1795,29 @@ index 0000000000000000000000000000000000000000..9f340eb34f728c42ee4bda53950533f7
 +import java.io.File
 +import java.io.IOException
 +import java.net.InetAddress
++import java.nio.file.DirectoryNotEmptyException
++import java.nio.file.Files
 +import javax.imageio.ImageIO
 +
 +class EhDownloadCompatibilityTest {
 +    @TempDir lateinit var directory: File
++
++    @AfterEach
++    fun removeTestImagesOnWindows() {
++        if (File.separatorChar != '\\') return
++        // Windows may briefly report a directory as non-empty after its last file has been removed.
++        // Delete only this test's direct children and retry that one transient failure before JUnit cleanup.
++        directory.listFiles().orEmpty().forEach { Files.delete(it.toPath()) }
++        repeat(6) { attempt ->
++            try {
++                Files.deleteIfExists(directory.toPath())
++                return
++            } catch (e: DirectoryNotEmptyException) {
++                if (attempt == 5) throw e
++                Thread.sleep(10L shl attempt)
++            }
++        }
++    }
 +
 +    private val credentials = mapOf(
 +        "cOoKiE" to "ipb_pass_hash=secret",

@@ -63,20 +63,27 @@ class DownloadCacheTest {
             every { getDownloadsDirectory() } returns null
             every { changes } returns MutableSharedFlow<Unit>()
         }
-        val cache = DownloadCache(context, mockk(), sourceManager, storageManager)
+        val cache =
+            DownloadCache(
+                CoroutineScope(kotlinx.coroutines.Dispatchers.IO),
+                context,
+                mockk(),
+                sourceManager,
+                storageManager,
+            )
         try {
             withTimeout(5_000) {
-                cache.getTotalDownloadCount()
+                val _ = cache.getTotalDownloadCount()
                 firstStarted.await()
                 cache.invalidateCache()
                 secondStarted.await()
 
                 assertTrue(firstCancelled.isCompleted)
-                assertEquals(0L, cache.field("lastRenew"))
+                assertEquals(null, cache.field("lastRenew"))
                 finishSecond.complete(Unit)
                 (cache.field("renewalJob") as Job).join()
-                assertTrue((cache.field("lastRenew") as Long) > 0L)
-                cache.getTotalDownloadCount()
+                assertTrue(cache.field("lastRenew") is kotlin.time.Instant)
+                val _ = cache.getTotalDownloadCount()
                 assertEquals(2, calls.get())
             }
         } finally {
@@ -124,9 +131,10 @@ class DownloadCacheTest {
                 every { getDownloadsDirectory() } returns root
                 every { changes } returns MutableSharedFlow<Unit>()
             }
-            val cache = DownloadCache(context, provider, sources, storage)
+            val cache =
+                DownloadCache(CoroutineScope(kotlinx.coroutines.Dispatchers.IO), context, provider, sources, storage)
             try {
-                cache.getTotalDownloadCount()
+                val _ = cache.getTotalDownloadCount()
                 withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
                 withTimeout(5_000) { (cache.field("updateDiskCacheJob") as Job).join() }
                 assertEquals(1, cache.getTotalDownloadCount())
@@ -142,13 +150,13 @@ class DownloadCacheTest {
                 } else {
                     every { failedDirectory.listFiles() } returns null
                 }
-                DownloadCache::class.java.getDeclaredField("lastRenew").apply { isAccessible = true }.setLong(cache, 0)
+                DownloadCache::class.java.getDeclaredField("lastRenew").apply { isAccessible = true }.set(cache, null)
 
                 assertEquals(1, cache.getTotalDownloadCount())
                 withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
                 assertSame(originalRoot, cache.field("rootDownloadsDir"))
                 assertEquals(true, cache.field("cacheValid"))
-                assertEquals(0L, cache.field("lastRenew"))
+                assertEquals(null, cache.field("lastRenew"))
                 withTimeout(5_000) { (cache.field("updateDiskCacheJob") as Job).join() }
                 assertArrayEquals(originalDisk, File(directory, "dl_index_cache_v3").readBytes())
 
@@ -163,13 +171,13 @@ class DownloadCacheTest {
                 }
                 assertEquals(1, cache.getTotalDownloadCount())
                 withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
-                assertTrue((cache.field("lastRenew") as Long) > 0)
+                assertTrue(cache.field("lastRenew") is kotlin.time.Instant)
                 assertEquals(1, cache.getTotalDownloadCount())
 
                 // A successful empty query must still replace the previous cache.
                 every { root.listFiles() } returns emptyArray()
-                DownloadCache::class.java.getDeclaredField("lastRenew").apply { isAccessible = true }.setLong(cache, 0)
-                cache.getTotalDownloadCount()
+                DownloadCache::class.java.getDeclaredField("lastRenew").apply { isAccessible = true }.set(cache, null)
+                val _ = cache.getTotalDownloadCount()
                 withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
                 assertEquals(0, cache.getTotalDownloadCount())
             } finally {
@@ -198,9 +206,9 @@ class DownloadCacheTest {
             every { getDownloadsDirectory() } returns null
             every { changes } returns MutableSharedFlow<Unit>()
         }
-        val cache = DownloadCache(context, mockk(), sources, storage)
+        val cache = DownloadCache(CoroutineScope(kotlinx.coroutines.Dispatchers.IO), context, mockk(), sources, storage)
         try {
-            cache.getTotalDownloadCount()
+            val _ = cache.getTotalDownloadCount()
             withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
             val pendingWrite = cache.field("updateDiskCacheJob") as Job
             cache.invalidateCache()
@@ -209,7 +217,7 @@ class DownloadCacheTest {
             // Longer than the production disk-write debounce, while the new scan remains suspended.
             delay(1_200)
             assertFalse(File(cacheDirectory, "dl_index_cache_v3").exists())
-            assertEquals(0L, cache.field("lastRenew"))
+            assertEquals(null, cache.field("lastRenew"))
             finish.complete(Unit)
             withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
             withTimeout(5_000) { (cache.field("updateDiskCacheJob") as Job).join() }
@@ -239,18 +247,18 @@ class DownloadCacheTest {
             every { getDownloadsDirectory() } returns null
             every { changes } returns MutableSharedFlow<Unit>()
         }
-        val cache = DownloadCache(context, mockk(), sources, storage)
+        val cache = DownloadCache(CoroutineScope(kotlinx.coroutines.Dispatchers.IO), context, mockk(), sources, storage)
         try {
-            cache.getTotalDownloadCount()
+            val _ = cache.getTotalDownloadCount()
             withTimeout(5_000) { entered.await() }
             val first = cache.field("renewalJob") as Job
             cache.invalidateCache()
             cache.invalidateCache()
-            assertEquals(0L, cache.field("lastRenew"))
+            assertEquals(null, cache.field("lastRenew"))
             release.complete(Unit)
             withTimeout(5_000) { first.join() }
             withTimeout(5_000) { (cache.field("renewalJob") as Job).join() }
-            assertTrue((cache.field("lastRenew") as Long) > 0)
+            assertTrue(cache.field("lastRenew") is kotlin.time.Instant)
             assertEquals(2, calls.get())
         } finally {
             release.complete(Unit)

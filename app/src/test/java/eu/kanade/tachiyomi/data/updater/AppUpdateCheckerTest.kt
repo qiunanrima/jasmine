@@ -18,14 +18,14 @@ class AppUpdateCheckerTest {
         coEvery { releases.await(any()) } returns GetApplicationRelease.Result.NoNewUpdate
         val checker = AppUpdateChecker(releases)
 
-        checker.checkForUpdate()
-        checker.checkForUpdate(forceCheck = true)
+        val _ = checker.checkForUpdate()
+        val _ = checker.checkForUpdate(forceCheck = true)
 
         coVerify(exactly = 1) {
-            releases.await(match { it.repository == "qiunanrima/jasmine" && !it.forceCheck })
+            val _ = releases.await(match { it.repository == "qiunanrima/jasmine" && !it.forceCheck })
         }
         coVerify(exactly = 1) {
-            releases.await(match { it.repository == "qiunanrima/jasmine" && it.forceCheck })
+            val _ = releases.await(match { it.repository == "qiunanrima/jasmine" && it.forceCheck })
         }
     }
 }

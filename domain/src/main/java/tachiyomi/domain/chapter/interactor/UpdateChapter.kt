@@ -11,6 +11,8 @@ class UpdateChapter(
     private val chapterRepository: ChapterRepository,
 ) {
 
+    suspend fun mergeProgress(updates: List<ChapterUpdate>) = chapterRepository.mergeProgress(updates)
+
     /** Updates a chapter while allowing callers to handle persistence failures. */
     suspend fun awaitOrThrow(chapterUpdate: ChapterUpdate) {
         chapterRepository.update(chapterUpdate)

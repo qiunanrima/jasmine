@@ -7,8 +7,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.source.Source
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,12 +21,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.domain.manga.model.toDomainManga
 import tachiyomi.core.common.preference.toggle
-import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.source.model.legacyLang
 import tachiyomi.domain.source.service.SourceManager
-import java.util.concurrent.Executors
+import tachiyomi.source.local.isLocal
 
 abstract class SearchViewModel(
     initialState: State = State(),
@@ -46,16 +46,9 @@ abstract class SearchViewModel(
         state.update(function)
     }
 
-    private val coroutineDispatcher = Executors.newFixedThreadPool(5).asCoroutineDispatcher()
+    private val coroutineDispatcher = Dispatchers.IO.limitedParallelism(5)
     private var searchJob: Job? = null
 
-    override fun onCleared() {
-        searchJob?.cancel()
-        coroutineDispatcher.close()
-        super.onCleared()
-    }
-
-    private val enabledLanguages = sourcePreferences.enabledLanguages.get()
     private val disabledSources = sourcePreferences.disabledSources.get()
     protected val pinnedSources = sourcePreferences.pinnedSources.get()
 
@@ -66,7 +59,7 @@ abstract class SearchViewModel(
         compareBy<Source>(
             { (map[it] as? SearchItemResult.Success)?.isEmpty ?: true },
             { "${it.id}" !in pinnedSources },
-            { "${it.name.lowercase()} (${it.lang})" },
+            { "${it.name.lowercase()} (${it.legacyLang})" },
         )
     }
 
@@ -80,8 +73,7 @@ abstract class SearchViewModel(
 
     @Composable
     fun getManga(initialManga: Manga): androidx.compose.runtime.State<Manga> {
-        return produceState(initialValue = initialManga, key1 = initialManga.source, key2 = initialManga.url) {
-            value = initialManga
+        return produceState(initialValue = initialManga) {
             getManga.subscribe(initialManga.url, initialManga.source)
                 .filterNotNull()
                 .collectLatest { manga ->
@@ -92,17 +84,13 @@ abstract class SearchViewModel(
 
     open suspend fun getEnabledSources(): List<Source> {
         return sourceManager.getAll()
-            .filter { it.lang in enabledLanguages && "${it.id}" !in disabledSources }
+            .filter { "${it.id}" !in disabledSources }
             .sortedWith(
                 compareBy(
                     { "${it.id}" !in pinnedSources },
-                    { "${it.name.lowercase()} (${it.lang})" },
+                    { "${it.name.lowercase()} (${it.legacyLang})" },
                 ),
             )
-    }
-
-    private suspend fun getSelectedSources(): List<Source> {
-        return getEnabledSources()
     }
 
     fun updateSearchQuery(query: String?) {
@@ -132,8 +120,9 @@ abstract class SearchViewModel(
 
         searchJob?.cancel()
 
-        searchJob = viewModelScope.launchIO {
-            val sources = getSelectedSources()
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
+            val sources = getEnabledSources()
+            if (!isActive) return@launch
 
             // Reuse previous results if possible
             if (sameQuery && !forceRefresh) {
@@ -161,7 +150,6 @@ abstract class SearchViewModel(
                         }
 
                         val titles = page.mangas
-                            .take(20)
                             .map { it.toDomainManga(source.id) }
                             .distinctBy { it.url }
                             .let { networkToLocalManga(it) }
@@ -183,22 +171,30 @@ abstract class SearchViewModel(
     private fun updateItems(items: Map<Source, SearchItemResult>) {
         state.update {
             it.copy(
-                items = items
-                    .toSortedMap(sortComparator(items)),
+                items = items.sorted(),
             )
         }
     }
 
     private fun updateItem(source: Source, result: SearchItemResult) {
-        state.update {
-            val items = it.items + (source to result)
-            it.copy(items = items.toSortedMap(sortComparator(items)))
+        state.update { currentState ->
+            val key = currentState.items.keys.find { it.id == source.id } ?: return@update currentState
+            val newItems = currentState.items + (key to result)
+            currentState.copy(
+                items = newItems.sorted(),
+            )
         }
     }
 
+    private fun Map<Source, SearchItemResult>.sorted(): Map<Source, SearchItemResult> {
+        return toList()
+            .sortedWith(compareBy(sortComparator(this)) { it.first })
+            .toMap()
+    }
+
     fun setMigrateDialog(currentId: Long, target: Manga) {
-        viewModelScope.launchIO {
-            val current = getManga.await(currentId) ?: return@launchIO
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = getManga.await(currentId) ?: return@launch
             state.update { it.copy(dialog = Dialog.Migrate(target, current)) }
         }
     }

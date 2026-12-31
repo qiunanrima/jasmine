@@ -100,7 +100,7 @@ class DownloadStoreTest {
 
         coEvery { getChapter.await(chapter.id) } throws IOException("unavailable")
         try {
-            store.restore()
+            val _ = store.restore()
             throw AssertionError("Expected lookup failure")
         } catch (_: IOException) {
             assertEquals(setOf("20", "21"), values.keys)

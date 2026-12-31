@@ -40,7 +40,8 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
+import tachiyomi.domain.chapter.interactor.GetChapterSummaryByMangaId
+import tachiyomi.domain.chapter.model.ChapterSummary
 import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
@@ -54,7 +55,7 @@ class MigrationListViewModelTest {
     private val source = mockk<Source>(relaxed = true)
     private val getManga = mockk<GetManga>()
     private val localManga = mockk<NetworkToLocalManga>()
-    private val chapters = mockk<GetChaptersByMangaId>()
+    private val chapters = mockk<GetChapterSummaryByMangaId>()
     private val migrate = mockk<MigrateMangaUseCase>()
     private val remote = mockk<UpdateMangaFromRemote>()
     private val current = Manga.create().copy(id = 1, source = 10)
@@ -66,7 +67,7 @@ class MigrationListViewModelTest {
     fun setUp() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         mockkStatic("eu.kanade.tachiyomi.source.SourceExtensionsKt")
-        every { source.getNameForMangaInfo() } returns "Source"
+        every { source.getNameForMangaInfo(preferences) } returns "Source"
         every { preferences.migrationHideUnmatched.get() } returns false
         every { preferences.migrationHideWithoutUpdates.get() } returns false
         every { preferences.migrationPrioritizeByChapters.get() } returns false
@@ -76,8 +77,8 @@ class MigrationListViewModelTest {
         coEvery { sourceManager.getOrStub(any()) } returns source
         coEvery { getManga.await(current.id) } returns current
         coEvery { getManga.await(manual.id) } returns manual
-        coEvery { chapters.await(any()) } returns emptyList()
-        coEvery { remote(source = source, manga = manual, fetchChapters = true) } returns
+        coEvery { chapters.await(any()) } returns ChapterSummary(1, 1.0)
+        coEvery { remote(source = source, manga = manual, updateChapters = true) } returns
             Result.success(RemoteMangaUpdate(manual, emptyList()))
     }
 
@@ -98,13 +99,13 @@ class MigrationListViewModelTest {
         mockkConstructor(SmartSourceSearchEngine::class)
         every { preferences.migrationSources.get() } returns listOf(20L)
         every { preferences.migrationHideWithoutUpdates.get() } returns true
-        coEvery { anyConstructed<SmartSourceSearchEngine>().regularSearch(source, current.title) } returns automatic
+        coEvery { anyConstructed<SmartSourceSearchEngine>().search(source, current, false) } returns automatic
         coEvery { localManga(automatic) } returns automatic
-        coEvery { remote(automatic, fetchChapters = true) } returns
+        coEvery { remote(automatic, updateChapters = true) } returns
             Result.success(RemoteMangaUpdate(automatic, emptyList()))
         val metadataStarted = CompletableDeferred<Unit>()
         val releaseMetadata = CompletableDeferred<Unit>()
-        coEvery { remote(automatic, fetchDetails = true, manualFetch = true) } coAnswers {
+        coEvery { remote(automatic, updateDetails = true, manualFetch = true) } coAnswers {
             metadataStarted.complete(Unit)
             withContext(NonCancellable) { releaseMetadata.await() }
             Result.success(RemoteMangaUpdate(automatic, emptyList()))
@@ -134,11 +135,11 @@ class MigrationListViewModelTest {
         withTimeout(5_000) { item.searchResult.first { it == SearchResult.NotFound } }
         val newer = manual.copy(id = 4)
         coEvery { getManga.await(newer.id) } returns newer
-        coEvery { remote(source = source, manga = newer, fetchChapters = true) } returns
+        coEvery { remote(source = source, manga = newer, updateChapters = true) } returns
             Result.success(RemoteMangaUpdate(newer, emptyList()))
         val firstStarted = CompletableDeferred<Unit>()
         val releaseFirst = CompletableDeferred<Unit>()
-        coEvery { remote(source = source, manga = manual, fetchChapters = true) } coAnswers {
+        coEvery { remote(source = source, manga = manual, updateChapters = true) } coAnswers {
             firstStarted.complete(Unit)
             withContext(NonCancellable) { releaseFirst.await() }
             Result.success(RemoteMangaUpdate(manual, emptyList()))
@@ -228,7 +229,7 @@ class MigrationListViewModelTest {
         try {
             vm.migrateMangas()
             assertTrue(vm.state.value.dialog is MigrationListViewModel.Dialog.Progress)
-            coVerify(exactly = 1) { migrate(current, manual, true, any()) }
+            coVerify(exactly = 1) { val _ = migrate(current, manual, true, any()) }
         } finally {
             releaseCancellation.complete(Unit)
         }
@@ -245,7 +246,7 @@ class MigrationListViewModelTest {
         withTimeout(5_000) { secondStarted.await() }
         try {
             assertTrue(vm.state.value.dialog is MigrationListViewModel.Dialog.Progress)
-            coVerify(exactly = 2) { migrate(current, manual, true, any()) }
+            coVerify(exactly = 2) { val _ = migrate(current, manual, true, any()) }
         } finally {
             releaseSecond.complete(Unit)
         }

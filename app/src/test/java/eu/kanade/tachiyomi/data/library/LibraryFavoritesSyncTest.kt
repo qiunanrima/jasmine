@@ -24,6 +24,7 @@ import tachiyomi.domain.manga.interactor.NetworkToLocalManga
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
 import java.io.IOException
+import kotlin.time.Instant
 
 class LibraryFavoritesSyncTest {
     private val manager = mockk<SourceManager>()
@@ -53,7 +54,8 @@ class LibraryFavoritesSyncTest {
         }
         coEvery { categories.await() } returns listOf(category)
         coEvery { library.await() } returns emptyList()
-        coEvery { importer(any<Manga>()) } answers { firstArg<Manga>().copy(id = 55, favorite = true) }
+        coEvery { importer(any<Manga>()) } answers
+            { firstArg<Manga>().copy(id = 55, favoriteAt = Instant.fromEpochMilliseconds(1)) }
     }
 
     private fun remote(id: String) = SManga.create().apply {
@@ -62,14 +64,20 @@ class LibraryFavoritesSyncTest {
     }
 
     private fun local(url: String) = LibraryManga(
-        Manga.create().copy(id = 1, source = 123, url = url, title = url, favorite = true),
+        Manga.create().copy(
+            id = 1,
+            source = 123,
+            url = url,
+            title = url,
+            favoriteAt = Instant.fromEpochMilliseconds(1),
+        ),
         listOf(category.id),
         0,
         0,
         0,
-        0,
-        0,
-        0,
+        null,
+        null,
+        null,
     )
 
     @Test
@@ -84,8 +92,8 @@ class LibraryFavoritesSyncTest {
 
         assertEquals(1, result.uploaded)
         assertEquals(emptyList<LibraryFavoritesSync.SyncFailure>(), result.failures)
-        coVerify(exactly = 0) { source.addFavoriteComic("https://e-hentai.org/g/123/abcdef/") }
-        coVerify(exactly = 1) { source.addFavoriteComic("/comic/456_abcdef") }
+        coVerify(exactly = 0) { val _ = source.addFavoriteComic("https://e-hentai.org/g/123/abcdef/") }
+        coVerify(exactly = 1) { val _ = source.addFavoriteComic("/comic/456_abcdef") }
     }
 
     @Test
@@ -99,7 +107,7 @@ class LibraryFavoritesSyncTest {
         assertEquals(0, result.uploaded)
         assertEquals(0, result.downloaded)
         assertEquals("读取收藏第 2 页", result.failures.single().operation)
-        coVerify(exactly = 0) { source.addFavoriteComic(any()) }
+        coVerify(exactly = 0) { val _ = source.addFavoriteComic(any()) }
     }
 
     @Test
@@ -107,7 +115,7 @@ class LibraryFavoritesSyncTest {
         coEvery { library.await() } returns listOf(local("/comic/123_abcdef"))
         coEvery { source.fetchFavoriteComics(1) } returns AlignedPageResult(listOf(remote("999_abcdef")), false)
         coEvery { source.addFavoriteComic(any()) } returns Result.failure(IOException("upload rejected"))
-        coEvery { importer(any<Manga>()) } answers { firstArg<Manga>().copy(id = 55, favorite = false) }
+        coEvery { importer(any<Manga>()) } answers { firstArg<Manga>().copy(id = 55, favoriteAt = null) }
         coEvery { update.awaitUpdateFavorite(55, true) } returns false
 
         val result = sync.syncAll()
@@ -126,7 +134,7 @@ class LibraryFavoritesSyncTest {
         }
         val result = sync.syncAll()
         assertEquals(0, result.failures.size)
-        coVerify(exactly = 1) { source.fetchFavoriteComics(21) }
+        coVerify(exactly = 1) { val _ = source.fetchFavoriteComics(21) }
     }
 
     @Test
@@ -135,8 +143,8 @@ class LibraryFavoritesSyncTest {
         coEvery { source.fetchFavoriteComics(any()) } returns AlignedPageResult(listOf(remote("999_abcdef")), true)
         val result = runBlocking { sync.syncAll() }
         assertEquals(1, result.failures.size)
-        coVerify(exactly = 0) { source.addFavoriteComic(any()) }
+        coVerify(exactly = 0) { val _ = source.addFavoriteComic(any()) }
         coEvery { source.fetchFavoriteComics(any()) } throws CancellationException("cancelled")
-        assertThrows(CancellationException::class.java) { runBlocking { sync.syncAll() } }
+        assertThrows(CancellationException::class.java) { runBlocking { val _ = sync.syncAll() } }
     }
 }

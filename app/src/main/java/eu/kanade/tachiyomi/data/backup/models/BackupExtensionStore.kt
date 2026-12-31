@@ -13,4 +13,5 @@ class BackupExtensionStore(
     @ProtoNumber(6) var contactDiscord: String?,
     @ProtoNumber(7) var isLegacy: Boolean?,
     @ProtoNumber(8) var extensionListUrl: String?,
+    @ProtoNumber(9) var iconUrl: String?,
 )

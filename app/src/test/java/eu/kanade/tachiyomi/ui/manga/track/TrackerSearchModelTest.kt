@@ -98,8 +98,8 @@ class TrackerSearchModelTest {
     private suspend fun verifyLateResponse(
         oldResponse: Result<List<TrackSearch>>,
         newResponse: Result<List<TrackSearch>>,
-        afterNewResult: (TrackerSearchScreen.Model) -> Unit = {},
-    ): TrackerSearchScreen.Model.State {
+        afterNewResult: (TrackerSearchViewModel) -> Unit = {},
+    ): TrackerSearchViewModel.State {
         val oldStarted = CompletableDeferred<Unit>()
         val releaseOld = CompletableDeferred<Unit>()
         val newStarted = CompletableDeferred<Unit>()
@@ -117,11 +117,13 @@ class TrackerSearchModelTest {
             releaseNew.await()
             newResponse.getOrThrow()
         }
-        val model = TrackerSearchScreen.Model(
+        val model = TrackerSearchViewModel(
             mangaId = 100,
             currentUrl = "current",
             initialQuery = "",
             trackerId = 123,
+            appScope = mockk(),
+            getManga = mockk(),
             trackerManager = manager,
         ).also { store.put("search", it) }
 

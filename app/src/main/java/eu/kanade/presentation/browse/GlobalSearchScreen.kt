@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SearchViewModel
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.SourceFilter
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.source.model.legacyLang
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.components.material.Scaffold
 
@@ -25,7 +26,6 @@ fun GlobalSearchScreen(
     navigateUp: () -> Unit,
     onChangeSearchQuery: (String?) -> Unit,
     onSearch: (String) -> Unit,
-    onRefresh: () -> Unit,
     onChangeSearchFilter: (SourceFilter) -> Unit,
     onToggleResults: () -> Unit,
     getManga: @Composable (Manga) -> State<Manga>,
@@ -51,16 +51,15 @@ fun GlobalSearchScreen(
             )
         },
     ) { paddingValues ->
-        val isSearching = state.progress < state.total
         GlobalSearchContent(
             items = state.filteredItems,
+            refreshing = state.progress < state.total,
+            onRefresh = { state.searchQuery?.let(onSearch) },
             contentPadding = paddingValues,
             getManga = getManga,
             onClickSource = onClickSource,
             onClickItem = onClickItem,
             onLongClickItem = onLongClickItem,
-            refreshing = isSearching,
-            onRefresh = onRefresh,
         )
     }
 }
@@ -92,7 +91,7 @@ internal fun GlobalSearchContent(
                         title = fromSourceId?.let {
                             "▶ ${source.name}".takeIf { source.id == fromSourceId }
                         } ?: source.name,
-                        subtitle = LocaleHelper.getLocalizedDisplayName(source.lang),
+                        subtitle = LocaleHelper.getLocalizedDisplayName(source.legacyLang),
                         onClick = { onClickSource(source) },
                         modifier = Modifier.animateItem(),
                     ) {

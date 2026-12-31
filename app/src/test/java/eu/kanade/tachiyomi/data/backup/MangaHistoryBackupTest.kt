@@ -13,27 +13,26 @@ import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaRestorer
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
-import tachiyomi.data.Chapters
 import tachiyomi.data.Database
-import tachiyomi.data.DateColumnAdapter
-import tachiyomi.data.History
-import tachiyomi.data.Mangas
-import tachiyomi.data.MemoColumnAdapter
-import tachiyomi.data.StringListColumnAdapter
-import tachiyomi.data.UpdateStrategyColumnAdapter
+import tachiyomi.data.DatabaseBindings
+import tachiyomi.data.backup.RestoreRepositoryImpl
 import tachiyomi.data.chapter.ChapterRepositoryImpl
+import tachiyomi.data.history.HistoryRepositoryImpl
 import tachiyomi.data.manga.MangaRepositoryImpl
+import tachiyomi.data.track.TrackRepositoryImpl
 import tachiyomi.domain.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.manga.interactor.FetchInterval
 import tachiyomi.domain.manga.model.Manga
 import java.util.Date
+import kotlin.time.Instant
 
 class MangaHistoryBackupTest {
     @Test
@@ -46,18 +45,20 @@ class MangaHistoryBackupTest {
             val target = database(targetDriver)
             Database.Schema.create(sourceDriver).await()
             Database.Schema.create(targetDriver).await()
-            val manga = Manga.create().copy(url = "/manga", title = "Manga", source = 1)
+            val manga = Manga.create().copy(url = "/manga", title = "Manga", source = 1, language = "en")
             val mangaId = MangaRepositoryImpl(source).insertNetworkManga(listOf(manga)).single().id
             val storedManga = manga.copy(id = mangaId)
-            val chapters = ChapterRepositoryImpl(source).addAll(
+            val chapters = ChapterRepositoryImpl(source).updateFromRemote(
+                emptyList(),
                 listOf(
                     Chapter.create().copy(mangaId = mangaId, url = "/read", name = "Read"),
                     Chapter.create().copy(mangaId = mangaId, url = "/other", name = "Other"),
                 ),
+                emptyList(),
             )
-            source.historyQueries.upsert(chapters.first().id, Date(1000), 50)
+            source.historyQueries.upsert(Instant.fromEpochMilliseconds(1000), 50, chapters.first().id)
 
-            val creator = MangaBackupCreator(source, mockk())
+            val creator = creator(source)
             observingDriver.observe = true
             val backup = creator(
                 listOf(storedManga),
@@ -70,26 +71,26 @@ class MangaHistoryBackupTest {
 
             // Mutating the source after the snapshot cannot remove exported history dependencies.
             observingDriver.observe = false
-            source.chaptersQueries.removeChaptersWithIds(chapters.map { it.id })
+            source.chapterQueries.removeChaptersWithIds(chapters.map { it.id })
 
-            val interval = mockk<FetchInterval> {
-                every { getWindow(any(), any()) } returns (0L to 0L)
-            }
+            val chapterRepository = ChapterRepositoryImpl(target)
             val restorer = MangaRestorer(
-                database = target,
+                restoreRepository = RestoreRepositoryImpl(
+                    target,
+                    MangaRepositoryImpl(target),
+                    chapterRepository,
+                    TrackRepositoryImpl(target),
+                ),
                 getCategories = mockk { coEvery { await() } returns emptyList() },
-                getMangaByUrlAndSourceId = mockk { coEvery { await(any(), any()) } returns null },
-                getChaptersByMangaId = GetChaptersByMangaId(ChapterRepositoryImpl(target)),
-                updateManga = mockk(relaxed = true),
-                getTracks = mockk { coEvery { await(any()) } returns emptyList() },
-                insertTrack = mockk(),
-                fetchInterval = interval,
+                fetchInterval = FetchInterval(GetChaptersByMangaId(chapterRepository)),
+                sourceManager = mockk(),
             )
-            restorer.restore(backup, emptyList())
+            restorer.restore(listOf(backup), emptyList())
 
-            val restored = target.historyQueries.getHistoryByChapterUrlAndMangaId("/read", 1).awaitAsOne()
-            assertEquals(1000L, restored.last_read?.time)
-            assertEquals(50L, restored.time_read)
+            val restored = target.historyQueries.getHistoryByMangaId(1).awaitAsOne()
+            assertEquals("/read", chapterRepository.getChapterById(restored.chapter_id)?.url)
+            assertEquals(1000L, restored.read_at?.toEpochMilliseconds())
+            assertEquals(50L, restored.read_duration)
         } finally {
             sourceDriver.close()
             targetDriver.close()
@@ -103,16 +104,16 @@ class MangaHistoryBackupTest {
             val observingDriver = SnapshotDriver(driver)
             val database = database(observingDriver)
             Database.Schema.create(driver).await()
-            val manga = Manga.create().copy(url = "/manga", title = "Manga", source = 1)
+            val manga = Manga.create().copy(url = "/manga", title = "Manga", source = 1, language = "en")
             val storedManga = MangaRepositoryImpl(database).insertNetworkManga(listOf(manga)).single()
             observingDriver.failHistory = true
 
             assertThrows(IllegalStateException::class.java) {
                 kotlinx.coroutines.runBlocking {
-                    MangaBackupCreator(database, mockk())(
+                    creator(database)(
                         listOf(storedManga),
                         BackupOptions(chapters = false, history = true, categories = false, tracking = false),
-                    )
+                    ).single()
                 }
             }
         } finally {
@@ -133,21 +134,25 @@ class MangaHistoryBackupTest {
             parameters: Int,
             binders: (SqlPreparedStatement.() -> Unit)?,
         ): QueryResult<R> {
-            if (sql.contains("FROM history H")) {
+            if (sql.contains("FROM history")) {
                 if (failHistory) error("Injected history read failure")
                 if (observe) historyTransaction = delegate.currentTransaction()
             }
-            if (observe && sql.contains("FROM chapters C")) {
+            if (observe && sql.contains("FROM chapter")) {
                 chapterTransaction = delegate.currentTransaction()
             }
             return delegate.executeQuery(identifier, sql, mapper, parameters, binders)
         }
     }
 
-    private fun database(driver: SqlDriver) = Database(
-        driver,
-        Chapters.Adapter(MemoColumnAdapter),
-        History.Adapter(DateColumnAdapter),
-        Mangas.Adapter(StringListColumnAdapter, UpdateStrategyColumnAdapter, MemoColumnAdapter),
+    private fun database(driver: SqlDriver) = DatabaseBindings.providesDatabase(driver)
+
+    private fun creator(database: Database) = MangaBackupCreator(
+        database,
+        MangaRepositoryImpl(database),
+        ChapterRepositoryImpl(database),
+        mockk(),
+        HistoryRepositoryImpl(database),
+        TrackRepositoryImpl(database),
     )
 }

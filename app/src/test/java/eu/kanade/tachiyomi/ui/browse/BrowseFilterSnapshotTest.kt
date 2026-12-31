@@ -142,6 +142,7 @@ class BrowseFilterSnapshotTest {
         }
         val incognito = mockk<GetIncognitoState> { coEvery { await(1L) } returns true }
         val model = BrowseSourceViewModel(
+            appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()),
             sourceId = 1L,
             listingQuery = null,
             sourceManager = manager,

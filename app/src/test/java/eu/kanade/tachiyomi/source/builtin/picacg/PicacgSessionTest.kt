@@ -1,9 +1,9 @@
 package eu.kanade.tachiyomi.source.builtin.picacg
 
 import com.picaapi.PicaClient
-import com.picaapi.PicaSession
 import com.picaapi.PicaConfig
 import com.picaapi.PicaException
+import com.picaapi.PicaSession
 import com.picaapi.PicaTokenStore
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer

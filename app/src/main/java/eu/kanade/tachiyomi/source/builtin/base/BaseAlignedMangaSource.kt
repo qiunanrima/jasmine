@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
+import tachiyomi.domain.source.model.legacyLangOf
 
 /**
  * 统一抽象基类：适用于 PicACG 与 JMComic 等已做语义对齐的现代漫画 API 源。
@@ -28,7 +29,11 @@ import kotlinx.coroutines.withContext
  */
 abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
 
-    override val lang: String = "zh"
+    override val language: String = "zh"
+
+    // HttpSource still derives persistent IDs from the legacy language code.
+    @Deprecated("Use language", ReplaceWith("language"))
+    final override val lang: String get() = legacyLangOf(language)
     override val supportsLatest: Boolean = true
 
     open val supportsCategories: Boolean = false
@@ -96,6 +101,7 @@ abstract class BaseAlignedMangaSource : HttpSource(), ConfigurableSource {
      * 该 API 是否支持漫画评论功能。
      */
     open val supportsComments: Boolean get() = false
+    open val supportsCommentLikes: Boolean get() = false
 
     /**
      * Whether comments should be exposed for this particular manga.

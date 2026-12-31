@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.track.model.Track
+import tachiyomi.domain.track.model.TrackDate
 
 @Inject
 @SingleIn(AppScope::class)
@@ -18,10 +19,10 @@ class DelayedTrackingStore(context: Context) {
     /**
      * Preference file where queued tracking updates are stored.
      */
-    private val preferences = context.getSharedPreferences("tracking_queue", Context.MODE_PRIVATE)
+    private val preferences by lazy { context.getSharedPreferences("tracking_queue", Context.MODE_PRIVATE) }
 
     @Synchronized
-    fun add(track: Track, lastChapterRead: Double) {
+    fun add(track: Track, lastChapterRead: Double, readDate: TrackDate? = null) {
         val previous = getItems().find { it.trackId == track.id && it.matches(track) }
         if (previous == null || lastChapterRead > previous.lastChapterRead) {
             logcat(LogPriority.DEBUG) { "Queuing track item: ${track.id}, last chapter read: $lastChapterRead" }
@@ -33,6 +34,8 @@ class DelayedTrackingStore(context: Context) {
                 track.libraryId,
                 track.remoteUrl,
                 lastChapterRead,
+                firstReadDate = previous?.firstReadDate ?: readDate,
+                lastReadDate = readDate,
             )
             preferences.edit {
                 putString(item.preferenceKey(), Json.encodeToString(item))
@@ -76,6 +79,8 @@ class DelayedTrackingStore(context: Context) {
         val libraryId: Long?,
         val remoteUrl: String,
         val lastChapterRead: Double,
+        val firstReadDate: TrackDate? = null,
+        val lastReadDate: TrackDate? = null,
     ) {
         fun preferenceKey(): String = "$trackId:$mangaId:$trackerId:$remoteId:$libraryId:$remoteUrl"
 

@@ -40,6 +40,7 @@ import tachiyomi.domain.track.model.Track
 import tachiyomi.domain.track.repository.TrackRepository
 import java.io.File
 import java.io.IOException
+import kotlin.time.Instant
 
 class MigrateMangaUseCaseTest {
     private val preferences = mockk<SourcePreferences>(relaxed = true)
@@ -54,7 +55,7 @@ class MigrateMangaUseCaseTest {
     private val tracks = mockk<TrackRepository>()
     private val covers = mockk<CoverCache>()
     private val remote = mockk<UpdateMangaFromRemote>()
-    private val current = Manga.create().copy(id = 1, source = 10, favorite = true, dateAdded = 123)
+    private val current = Manga.create().copy(id = 1, source = 10, favoriteAt = Instant.fromEpochMilliseconds(123))
     private val target = Manga.create().copy(id = 2, source = 20)
     private lateinit var migrate: MigrateMangaUseCase
 
@@ -66,7 +67,7 @@ class MigrateMangaUseCaseTest {
         every { preferences.migrationFlags.get() } returns setOf(MigrationFlag.REMOVE_DOWNLOAD)
         coEvery { sourceManager.get(any()) } returns source
         every { trackerManager.trackers } returns emptyList()
-        coEvery { remote(target, fetchChapters = true) } returns Result.success(RemoteMangaUpdate(target, emptyList()))
+        coEvery { remote(target, updateChapters = true) } returns Result.success(RemoteMangaUpdate(target, emptyList()))
         coEvery { tracks.getTracksByMangaId(current.id) } returns emptyList()
         coEvery { updateManga.awaitAll(any()) } returns true
         coEvery { downloads.deleteMangaAndAwait(any()) } returns Unit
@@ -79,7 +80,7 @@ class MigrateMangaUseCaseTest {
     @Test
     fun `network failure preserves source library and downloads`() = runBlocking {
         val failure = IOException("offline")
-        coEvery { remote(target, fetchChapters = true) } returns Result.failure(failure)
+        coEvery { remote(target, updateChapters = true) } returns Result.failure(failure)
 
         assertSame(failure, migrate(current, target, true).exceptionOrNull())
         assertSourceUntouched()
@@ -128,25 +129,26 @@ class MigrateMangaUseCaseTest {
     @Test
     fun `chapter migration writes only positive flags and migrated fetch dates`() = runBlocking {
         every { preferences.migrationFlags.get() } returns setOf(MigrationFlag.CHAPTER)
-        val original = Chapter.create().copy(chapterNumber = 1.0, read = true, dateFetch = 123)
+        val original = Chapter.create().copy(number = "1", read = true, dateFetch = Instant.fromEpochMilliseconds(123))
         val targetChapter = Chapter.create().copy(
             id = 50,
-            chapterNumber = 1.0,
+            number = "1",
             bookmark = true,
             lastPageRead = 5,
-            version = 2,
         )
         coEvery { chapterRepository.getChapterByMangaId(current.id, false) } returns listOf(original)
         coEvery { chapterRepository.getChapterByMangaId(target.id, false) } returns listOf(
             targetChapter,
             Chapter.create().copy(id = 51), // Unknown chapter numbers must never be written back.
-            Chapter.create().copy(id = 52, chapterNumber = 2.0),
+            Chapter.create().copy(id = 52, number = "2"),
         )
         coEvery { chapterRepository.mergeProgress(any()) } coAnswers {
-            assertEquals(listOf(ChapterUpdate(id = 50, read = true)), firstArg())
-        }
-        coEvery { chapterRepository.updateAll(any()) } coAnswers {
-            assertEquals(listOf(ChapterUpdate(id = 50, dateFetch = 123)), firstArg())
+            val update = firstArg<List<ChapterUpdate>>().single()
+            assertEquals(50L, update.id)
+            assertEquals(true, update.read)
+            assertEquals(null, update.bookmark)
+            assertEquals(null, update.lastPageRead)
+            assertEquals(Instant.fromEpochMilliseconds(123), update.dateFetch)
         }
 
         assertTrue(migrate(current, target, true).isSuccess)
@@ -162,8 +164,8 @@ class MigrateMangaUseCaseTest {
         coEvery { tracks.getTracksByMangaId(current.id) } returns listOf(track)
 
         assertTrue(migrate(current, target, true).isSuccess)
-        coVerify(exactly = 0) { tracks.insertAll(any()) }
-        verify(exactly = 0) { service.migrateTrack(any(), any(), any()) }
+        coVerify(exactly = 0) { tracks.upsertAll(any()) }
+        verify(exactly = 0) { val _ = service.migrateTrack(any(), any(), any()) }
     }
 
     @Test
@@ -176,10 +178,10 @@ class MigrateMangaUseCaseTest {
         every { service.accept(source) } returns true
         every { service.migrateTrack(track.copy(mangaId = target.id), target, source) } returns migrated
         coEvery { tracks.getTracksByMangaId(current.id) } returns listOf(track)
-        coEvery { tracks.insertAll(any()) } returns Unit
+        coEvery { tracks.upsertAll(any()) } returns Unit
 
         assertTrue(migrate(current, target, true).isSuccess)
-        coVerify(exactly = 1) { tracks.insertAll(listOf(migrated)) }
+        coVerify(exactly = 1) { tracks.upsertAll(listOf(migrated)) }
     }
 
     @Test
@@ -187,10 +189,10 @@ class MigrateMangaUseCaseTest {
         val track = track(2)
         every { trackerManager.get(2) } returns mockk()
         coEvery { tracks.getTracksByMangaId(current.id) } returns listOf(track)
-        coEvery { tracks.insertAll(any()) } returns Unit
+        coEvery { tracks.upsertAll(any()) } returns Unit
 
         assertTrue(migrate(current, target, true).isSuccess)
-        coVerify(exactly = 1) { tracks.insertAll(listOf(track.copy(mangaId = target.id))) }
+        coVerify(exactly = 1) { tracks.upsertAll(listOf(track.copy(mangaId = target.id))) }
     }
 
     @Test
@@ -238,8 +240,8 @@ class MigrateMangaUseCaseTest {
         coEvery { updateManga.awaitAll(any()) } coAnswers {
             val updates = firstArg<List<tachiyomi.domain.manga.model.MangaUpdate>>()
             assertEquals(listOf(target.id, current.id), updates.map { it.id })
-            assertEquals(true, updates.first().favorite)
-            assertEquals(false, updates.last().favorite)
+            assertEquals(current.favoriteAt, updates.first().favoriteAt)
+            assertEquals(null, updates.last().favoriteAt)
             true
         }
 
@@ -274,7 +276,7 @@ class MigrateMangaUseCaseTest {
         assertTrue(migrate(current, target.copy(id = 3), false, session).isSuccess)
         assertEquals(MigrationSession.State.Complete, session.state.value)
         coVerify(exactly = 1) { updateManga.awaitAll(any()) }
-        coVerify(exactly = 1) { remote(target, fetchChapters = true) }
+        coVerify(exactly = 1) { val _ = remote(target, updateChapters = true) }
         coVerify(exactly = 2) { downloads.deleteMangaAndAwait(current) }
     }
 
@@ -283,7 +285,7 @@ class MigrateMangaUseCaseTest {
         val session = MigrationSession()
         coEvery { downloads.deleteMangaAndAwait(current) } throws CancellationException("cleanup cancelled")
         try {
-            migrate(current, target, true, session)
+            val _ = migrate(current, target, true, session)
             error("Cancellation must propagate")
         } catch (_: CancellationException) {
             assertTrue(session.state.value is MigrationSession.State.CleanupPending)
@@ -327,10 +329,10 @@ class MigrateMangaUseCaseTest {
 
     @Test
     fun `cancellation propagates without cleanup`() = runBlocking {
-        coEvery { remote(target, fetchChapters = true) } returns Result.failure(CancellationException("cancel"))
+        coEvery { remote(target, updateChapters = true) } returns Result.failure(CancellationException("cancel"))
         var cancelled = false
         try {
-            migrate(current, target, true)
+            val _ = migrate(current, target, true)
         } catch (_: CancellationException) {
             cancelled = true
         }
@@ -361,8 +363,8 @@ class MigrateMangaUseCaseTest {
         status = 1,
         score = 0.0,
         remoteUrl = "/old-remote",
-        startDate = 0,
-        finishDate = 0,
+        startDate = null,
+        finishDate = null,
         private = false,
     )
 }

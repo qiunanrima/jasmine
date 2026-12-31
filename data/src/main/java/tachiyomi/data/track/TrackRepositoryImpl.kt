@@ -21,48 +21,61 @@ class TrackRepositoryImpl(
 ) : TrackRepository {
 
     override suspend fun getTrackById(id: Long): Track? {
-        return database.manga_syncQueries
+        return database.manga_trackQueries
             .getTrackById(id, TrackMapper::mapTrack)
             .awaitAsOneOrNull()
     }
 
     override suspend fun getTracksByMangaId(mangaId: Long): List<Track> {
-        return database.manga_syncQueries
+        return database.manga_trackQueries
             .getTracksByMangaId(mangaId, TrackMapper::mapTrack)
             .awaitAsList()
     }
 
+    override suspend fun getTracksByMangaIds(mangaIds: List<Long>): Map<Long, List<Track>> {
+        return database.manga_trackQueries
+            .getTracksByMangaIds(mangaIds, TrackMapper::mapTrack)
+            .awaitAsList()
+            .groupBy { it.mangaId }
+    }
+
+    override suspend fun getTracks(): List<Track> {
+        return database.manga_trackQueries
+            .getTracks(TrackMapper::mapTrack)
+            .awaitAsList()
+    }
+
     override fun getTracksAsFlow(): Flow<List<Track>> {
-        return database.manga_syncQueries
+        return database.manga_trackQueries
             .getTracks(TrackMapper::mapTrack)
             .subscribeToList()
     }
 
     override fun getTracksByMangaIdAsFlow(mangaId: Long): Flow<List<Track>> {
-        return database.manga_syncQueries
+        return database.manga_trackQueries
             .getTracksByMangaId(mangaId, TrackMapper::mapTrack)
             .subscribeToList()
     }
 
     override suspend fun delete(mangaId: Long, trackerId: Long) {
-        database.manga_syncQueries.delete(
+        database.manga_trackQueries.delete(
             mangaId = mangaId,
-            syncId = trackerId,
+            trackerId = trackerId,
         )
     }
 
-    override suspend fun insert(track: Track) {
-        insertValues(track)
+    override suspend fun upsert(track: Track) {
+        upsertValues(track)
     }
 
-    override suspend fun insertAll(tracks: List<Track>) {
-        insertValues(*tracks.toTypedArray())
+    override suspend fun upsertAll(tracks: List<Track>) {
+        upsertValues(*tracks.toTypedArray())
     }
 
     override suspend fun updateIfTargetUnchanged(expected: Track, track: Track): Boolean {
         require(track.id == expected.id && track.mangaId == expected.mangaId && track.trackerId == expected.trackerId)
         return database.transactionWithResult {
-            database.manga_syncQueries.updateIfTargetUnchanged(
+            database.manga_trackQueries.updateIfTargetUnchanged(
                 remoteId = track.remoteId,
                 libraryId = track.libraryId,
                 title = track.title,
@@ -76,22 +89,22 @@ class TrackRepositoryImpl(
                 private = track.private,
                 expectedId = expected.id,
                 expectedMangaId = expected.mangaId,
-                expectedSyncId = expected.trackerId,
+                expectedTrackerId = expected.trackerId,
                 expectedRemoteId = expected.remoteId,
                 expectedLibraryId = expected.libraryId,
                 expectedRemoteUrl = expected.remoteUrl,
             )
             // Read changes() on the same connection, before another transaction can write.
-            database.manga_syncQueries.getTrackUpdateCount().awaitAsOne() == 1L
+            database.manga_trackQueries.getTrackUpdateCount().awaitAsOne() == 1L
         }
     }
 
-    private suspend fun insertValues(vararg tracks: Track) {
+    private suspend fun upsertValues(vararg tracks: Track) {
         database.transaction {
             tracks.forEach { mangaTrack ->
-                database.manga_syncQueries.insert(
+                database.manga_trackQueries.upsert(
                     mangaId = mangaTrack.mangaId,
-                    syncId = mangaTrack.trackerId,
+                    trackerId = mangaTrack.trackerId,
                     remoteId = mangaTrack.remoteId,
                     libraryId = mangaTrack.libraryId,
                     title = mangaTrack.title,

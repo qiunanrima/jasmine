@@ -1,76 +1,45 @@
 package eu.kanade.tachiyomi.ui.updates
 
-import androidx.compose.animation.graphics.res.animatedVectorResource
-import androidx.compose.animation.graphics.res.rememberAnimatedVectorPainter
-import androidx.compose.animation.graphics.vector.AnimatedImageVector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.Navigator
-import cafe.adriel.voyager.navigator.currentOrThrow
-import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
-import cafe.adriel.voyager.navigator.tab.TabOptions
+import androidx.navigation3.runtime.result.LocalResultEventBus
+import androidx.navigation3.runtime.result.ResultEffect
 import dev.zacsweers.metrox.viewmodel.metroViewModel
 import eu.kanade.presentation.updates.UpdateScreen
 import eu.kanade.presentation.updates.UpdatesDeleteConfirmationDialog
 import eu.kanade.presentation.updates.UpdatesFilterDialog
-import eu.kanade.presentation.util.Tab
-import eu.kanade.tachiyomi.R
-import eu.kanade.tachiyomi.ui.download.DownloadQueueScreen
-import eu.kanade.tachiyomi.ui.home.HomeScreen
+import eu.kanade.tachiyomi.ui.home.ShowBottomNavEvent
+import eu.kanade.tachiyomi.ui.home.TopLevelRoute
 import eu.kanade.tachiyomi.ui.main.MainActivity
-import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.updates.UpdatesViewModel.Event
 import kotlinx.coroutines.flow.collectLatest
-import mihon.feature.upcoming.UpcomingScreen
+import mihon.core.navigation.DownloadQueueRoute
+import mihon.core.navigation.LocalNavigator
+import mihon.core.navigation.MangaRoute
+import mihon.core.navigation.UpcomingRoute
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
-import tachiyomi.presentation.core.i18n.stringResource
-
-data object UpdatesTab : Tab {
-
-    override val options: TabOptions
-        @Composable
-        get() {
-            val isSelected = LocalTabNavigator.current.current.key == key
-            val image = AnimatedImageVector.animatedVectorResource(R.drawable.anim_updates_enter)
-            return TabOptions(
-                index = 1u,
-                title = stringResource(MR.strings.label_recent_updates),
-                icon = rememberAnimatedVectorPainter(image, isSelected),
-            )
-        }
-
-    override suspend fun onReselect(navigator: Navigator) {
-        navigator.push(DownloadQueueScreen)
-    }
-
-    @Composable
-    override fun Content() {
-        UpdatesContent()
-    }
-}
 
 @Composable
-fun UpdatesContent(
-    topBarTabs: @Composable () -> Unit = {},
-) {
+fun UpdatesTab(topBarTabs: @Composable () -> Unit) {
     val context = LocalContext.current
-    val navigator = LocalNavigator.currentOrThrow
+    val navigator = LocalNavigator.current
+    val resultBus = LocalResultEventBus.current
     val viewModel = metroViewModel<UpdatesViewModel>()
     val settingsViewModel = metroViewModel<UpdatesSettingsViewModel>()
     val state by viewModel.state.collectAsStateWithLifecycle()
 
     UpdateScreen(
+        topBarTabs = topBarTabs,
         state = state,
         snackbarHostState = viewModel.snackbarHostState,
         lastUpdated = viewModel.lastUpdated,
-        onClickCover = { item -> navigator.push(MangaScreen(item.update.mangaId)) },
+        onClickCover = { item -> navigator.push(MangaRoute(item.update.mangaId)) },
         onSelectAll = viewModel::toggleAllSelection,
         onInvertSelection = viewModel::invertSelection,
         onUpdateLibrary = viewModel::updateLibrary,
@@ -83,10 +52,9 @@ fun UpdatesContent(
             val intent = ReaderActivity.newIntent(context, it.update.mangaId, it.update.chapterId)
             context.startActivity(intent)
         },
-        onCalendarClicked = { navigator.push(UpcomingScreen()) },
+        onCalendarClicked = { navigator.push(UpcomingRoute) },
         onFilterClicked = viewModel::showFilterDialog,
         hasActiveFilters = state.hasActiveFilters,
-        topBarTabs = topBarTabs,
     )
 
     val onDismissDialog = { viewModel.setDialog(null) }
@@ -125,7 +93,9 @@ fun UpdatesContent(
     }
 
     LaunchedEffect(state.selectionMode) {
-        HomeScreen.showBottomNav(!state.selectionMode)
+        resultBus.sendResult(
+            result = ShowBottomNavEvent(!state.selectionMode),
+        )
     }
 
     LaunchedEffect(state.isLoading) {
@@ -133,6 +103,11 @@ fun UpdatesContent(
             (context as? MainActivity)?.ready = true
         }
     }
+
+    ResultEffect<Unit>(resultKey = TopLevelRoute.Updates.reselectEventKey) {
+        navigator.push(DownloadQueueRoute)
+    }
+
     DisposableEffect(Unit) {
         viewModel.resetNewUpdatesCount()
 

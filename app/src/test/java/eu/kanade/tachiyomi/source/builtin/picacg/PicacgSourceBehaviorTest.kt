@@ -18,7 +18,7 @@ class PicacgSourceBehaviorTest {
     @Test
     fun `browsing rejects multiple categories instead of silently dropping them`() {
         assertThrows(IllegalArgumentException::class.java) {
-            picacgBrowsingCategory(listOf("Romance", "Comedy"))
+            val _ = picacgBrowsingCategory(listOf("Romance", "Comedy"))
         }
         assertEquals("Romance", picacgBrowsingCategory(listOf("Romance")))
         assertEquals(null, picacgBrowsingCategory(emptyList()))

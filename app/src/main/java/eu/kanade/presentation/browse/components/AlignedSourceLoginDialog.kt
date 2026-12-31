@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -15,10 +17,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,18 +30,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.builtin.ehentai.EhentaiSource
-import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import kotlinx.coroutines.launch
+import mihon.core.navigation.LocalNavigator
+import mihon.core.navigation.WebViewRoute
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.rounded.VisibilityOff
+import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 
 @Composable
 fun AlignedSourceLoginDialog(
@@ -46,13 +46,16 @@ fun AlignedSourceLoginDialog(
     onLoginSuccess: () -> Unit,
 ) {
     val isEh = source is EhentaiSource
-    val navigator = LocalNavigator.currentOrThrow
+    val navigator = LocalNavigator.current
     var account by remember { mutableStateOf(if (isEh) "" else source.savedAccount.orEmpty()) }
-    var password by remember { mutableStateOf("") }
+    val passwordState = remember { TextFieldState() }
+    val password = passwordState.text.toString()
     var passwordVisible by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(password) { errorMessage = null }
 
     AlertDialog(
         onDismissRequest = { if (!isLoading) onDismissRequest() },
@@ -87,7 +90,7 @@ fun AlignedSourceLoginDialog(
                         onClick = {
                             onDismissRequest()
                             navigator.push(
-                                WebViewScreen(
+                                WebViewRoute(
                                     url = "https://forums.e-hentai.org/index.php?act=Login&CODE=00",
                                     initialTitle = "E-Hentai 登录",
                                     sourceId = source.id,
@@ -110,25 +113,19 @@ fun AlignedSourceLoginDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        errorMessage = null
-                    },
+                OutlinedSecureTextField(
+                    state = passwordState,
                     label = { Text(if (isEh) "ipb_pass_hash" else "密码") },
-                    singleLine = true,
                     enabled = !isLoading,
-                    visualTransformation = if (passwordVisible) {
-                        VisualTransformation.None
+                    textObfuscationMode = if (passwordVisible) {
+                        TextObfuscationMode.Visible
                     } else {
-                        PasswordVisualTransformation()
+                        TextObfuscationMode.Hidden
                     },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
                         IconButton(onClick = { passwordVisible = !passwordVisible }) {
                             Icon(
-                                imageVector = MaterialSymbols.Rounded.VisibilityOff,
+                                imageVector = MaterialSymbols.RoundedFilled.VisibilityOff,
                                 contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
                             )
                         }
@@ -193,7 +190,7 @@ fun AlignedSourceLoginDialog(
                         onClick = {
                             source.logout()
                             account = ""
-                            password = ""
+                            passwordState.clearText()
                             onLoginSuccess()
                             onDismissRequest()
                         },

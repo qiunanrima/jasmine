@@ -12,8 +12,6 @@ import eu.kanade.tachiyomi.source.builtin.jmcomic.JmcomicSource
 import eu.kanade.tachiyomi.source.builtin.picacg.PicacgSource
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -21,6 +19,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import mihon.core.metro.AppCoroutineScope
 import tachiyomi.domain.source.model.StubSource
 import tachiyomi.domain.source.repository.StubSourceRepository
 import tachiyomi.domain.source.service.SourceManager
@@ -31,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
 @SingleIn(AppScope::class)
 @ContributesBinding(AppScope::class)
 class AndroidSourceManager(
+    @AppCoroutineScope private val scope: CoroutineScope,
     private val sourceRepository: StubSourceRepository,
     private val localSource: LocalSource,
     private val picacgSource: PicacgSource,
@@ -40,8 +40,6 @@ class AndroidSourceManager(
     private val fourKhdSource: FourKhdSource,
     private val downloadManager: Lazy<DownloadManager>,
 ) : SourceManager {
-
-    private val scope = CoroutineScope(Job() + Dispatchers.IO)
 
     /**
      * Null until the extensions have loaded, so that nothing observes the empty seed value.
@@ -75,18 +73,15 @@ class AndroidSourceManager(
         scope.launch {
             sourceRepository.subscribeAll()
                 .collectLatest { sources ->
-                    val mutableMap = stubSourcesMap.toMutableMap()
-                    sources.forEach {
-                        mutableMap[it.id] = it
-                    }
-                    stubSourcesMap.clear()
-                    stubSourcesMap.putAll(mutableMap)
+                    val stubs = sources.associateBy { it.id }
+                    stubSourcesMap.putAll(stubs)
+                    stubSourcesMap.keys.retainAll(stubs.keys)
                 }
         }
     }
 
     /**
-     * Awaits the extensions to have loaded before returning the sources.
+     * Waits for built-in sources to be initialized.
      */
     private suspend fun sourcesMap(): Map<Long, Source> = sourcesMapFlow.filterNotNull().first()
 
@@ -117,7 +112,7 @@ class AndroidSourceManager(
         scope.launch {
             val dbSource = sourceRepository.getStubSource(source.id)
             if (dbSource == source) return@launch
-            sourceRepository.upsertStubSource(source.id, source.lang, source.name)
+            sourceRepository.upsertStubSource(source.id, source.language, source.name)
             if (dbSource != null) {
                 downloadManager.value.renameSource(dbSource, source)
             }
@@ -128,6 +123,6 @@ class AndroidSourceManager(
         sourceRepository.getStubSource(id)?.let {
             return it
         }
-        return StubSource(id = id, lang = "", name = "")
+        return StubSource(id = id, language = "", name = "")
     }
 }

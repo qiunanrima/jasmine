@@ -40,9 +40,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import cafe.adriel.voyager.core.screen.Screen
-import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.browse.components.AlignedSourceLoginDialog
 import eu.kanade.presentation.browse.components.BrowseSourceLoadingItem
 import eu.kanade.presentation.components.AppBar
@@ -54,19 +51,20 @@ import eu.kanade.presentation.library.components.MangaListItem
 import eu.kanade.tachiyomi.source.builtin.base.AlignedPageResult
 import eu.kanade.tachiyomi.source.builtin.base.BaseAlignedMangaSource
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.app.di.appGraph
+import mihon.core.navigation.LocalNavigator
+import mihon.core.navigation.MangaRoute
 import mihon.domain.manga.model.toDomainManga
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.automirroredrounded.ViewList
+import mihon.icons.materialsymbols.automirroredroundedfilled.ViewList
 import mihon.icons.materialsymbols.rounded.Person
 import mihon.icons.materialsymbols.rounded.Refresh
-import mihon.icons.materialsymbols.rounded.ViewModule
+import mihon.icons.materialsymbols.roundedfilled.ViewModule
 import tachiyomi.domain.library.model.LibraryDisplayMode
 import tachiyomi.domain.manga.model.MangaCover
 import tachiyomi.i18n.MR
@@ -86,7 +84,7 @@ import tachiyomi.presentation.core.util.plus
  */
 open class BaseRemoteFavoritesScreen(
     open val sourceId: Long,
-) : Screen {
+) {
 
     /**
      * 界面标题，子类可覆盖自定义
@@ -129,8 +127,8 @@ open class BaseRemoteFavoritesScreen(
     }
 
     @Composable
-    override fun Content() {
-        val navigator = LocalNavigator.currentOrThrow
+    fun Content() {
+        val navigator = LocalNavigator.current
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val snackbarHostState = remember { SnackbarHostState() }
@@ -267,7 +265,7 @@ open class BaseRemoteFavoritesScreen(
                     val localManga = withContext(Dispatchers.IO) {
                         networkToLocalManga(sManga.toDomainManga(sourceId))
                     }
-                    navigator.push(MangaScreen(localManga.id))
+                    navigator.push(MangaRoute(localManga.id))
                 } catch (e: Throwable) {
                     snackbarHostState.showSnackbar("打开漫画失败: ${e.message}")
                 }
@@ -300,9 +298,9 @@ open class BaseRemoteFavoritesScreen(
                                         AppBar.Action(
                                             title = stringResource(MR.strings.action_display_mode),
                                             icon = if (displayMode == LibraryDisplayMode.List) {
-                                                MaterialSymbols.AutoMirroredRounded.ViewList
+                                                MaterialSymbols.AutoMirroredRoundedFilled.ViewList
                                             } else {
-                                                MaterialSymbols.Rounded.ViewModule
+                                                MaterialSymbols.RoundedFilled.ViewModule
                                             },
                                             onClick = {
                                                 displayMode = if (displayMode == LibraryDisplayMode.List) {
@@ -398,7 +396,7 @@ open class BaseRemoteFavoritesScreen(
                                         sourceId = sourceId,
                                         isMangaFavorite = true,
                                         url = item.thumbnail_url,
-                                        lastModified = 0L,
+                                        lastModified = null,
                                     ),
                                     badge = {},
                                     isSelected = false,
@@ -435,7 +433,7 @@ open class BaseRemoteFavoritesScreen(
                                         sourceId = sourceId,
                                         isMangaFavorite = true,
                                         url = item.thumbnail_url,
-                                        lastModified = 0L,
+                                        lastModified = null,
                                     ),
                                     coverBadgeStart = {},
                                     isSelected = false,

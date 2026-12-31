@@ -2,23 +2,25 @@
 # Requires sqlite3 on PATH. Reads production schema, history merge query and migration.
 $ErrorActionPreference = 'Stop'
 $sqlRoot = Join-Path $PSScriptRoot '../../main/sqldelight/tachiyomi'
-$chaptersSource = Get-Content -Raw (Join-Path $sqlRoot 'data/chapters.sq')
+$chaptersSource = Get-Content -Raw (Join-Path $sqlRoot 'data/chapter.sq')
 $historySource = Get-Content -Raw (Join-Path $sqlRoot 'data/history.sq')
 $migration = Get-Content -Raw (Join-Path $sqlRoot 'migrations/15.sqm')
 
-function Get-Schema([string]$source) {
-    $schema = [regex]::Split($source, '(?m)^\w+\s*[:{]', 2)[0]
-    $schema = $schema -replace '(?m)^import .*;\s*', ''
-    return $schema -replace ' AS (Boolean|JsonObject|Date|List<String>|UpdateStrategy)(?![A-Za-z0-9_])', ''
+function ConvertTo-SqliteStatement([string]$source) {
+    $source = $source -replace '(?m)^import .*;\s*', ''
+    return $source -replace '\b(INTEGER|TEXT|REAL|BLOB) AS [A-Z][a-zA-Z<>?,. ]*?(?= NOT NULL| DEFAULT|,?\r?\n|\);)', '$1'
 }
 
+$legacy = Get-Content -Raw (Join-Path $PSScriptRoot 'JasmineV16.sql')
+$oldSchema = $legacy -replace 'PRIMARY KEY AUTOINCREMENT', 'PRIMARY KEY'
 $schema = (Get-ChildItem (Join-Path $sqlRoot 'data/*.sq') | ForEach-Object {
-    Get-Schema (Get-Content -Raw $_.FullName)
+    $schemaSource = [regex]::Split((Get-Content -Raw $_.FullName), '(?m)^\w+\s*[:{]')[0]
+    ConvertTo-SqliteStatement $schemaSource
 }) -join "`n"
-$views = (Get-ChildItem (Join-Path $sqlRoot 'view/*.sq') | ForEach-Object {
-    Get-Schema (Get-Content -Raw $_.FullName)
-}) -join "`n"
-$oldSchema = $schema -replace 'PRIMARY KEY AUTOINCREMENT', 'PRIMARY KEY'
+$upgrade = (Get-ChildItem (Join-Path $sqlRoot 'migrations/*.sqm') |
+    Where-Object { [int]$_.BaseName -ge 16 } |
+    Sort-Object { [int]$_.BaseName } |
+    ForEach-Object { ConvertTo-SqliteStatement (Get-Content -Raw $_.FullName) }) -join "`n"
 $merge = [regex]::Match($historySource, '(?s)mergeChapterHistory:\s*(.*?;)').Groups[1].Value
 if (!$merge -or !$chaptersSource.Contains('PRIMARY KEY AUTOINCREMENT')) { throw 'Production SQL missing' }
 
@@ -59,7 +61,7 @@ $preserved = @(
 
 foreach ($foreignKeys in @(0, 1)) {
     Assert-Sql "migration preserves rows, history, views and triggers with foreign_keys=$foreignKeys" (@(
-        "PRAGMA foreign_keys=$foreignKeys;", $oldSchema, $views, $manga, $seed,
+        "PRAGMA foreign_keys=$foreignKeys;", $oldSchema, $manga, $seed,
         'BEGIN;', $migration, 'COMMIT;'
     ) + $preserved + @(
         'DELETE FROM chapters WHERE _id=42;'
@@ -74,29 +76,66 @@ foreach ($foreignKeys in @(0, 1)) {
 }
 
 Assert-Sql 'migration rolls back schema and all cascaded history' (@(
-    'PRAGMA foreign_keys=ON;', $oldSchema, $views, $manga, $seed,
+    'PRAGMA foreign_keys=ON;', $oldSchema, $manga, $seed,
     'BEGIN;', $migration, 'ROLLBACK;'
 ) + $preserved + @(
     "SELECT instr(sql,'AUTOINCREMENT')=0 FROM sqlite_master WHERE name='chapters';"
     "SELECT count(*)=0 FROM sqlite_master WHERE name IN ('chapters_id_migration','history_id_migration');"
 )) 10
 
-$mergeNew = $merge.Replace(':chapterId', '43').Replace(':previousChapterIds', '(8,42)')
-Assert-Sql 'history merge preserves duration and latest date then cascades on actual deletion' @(
-    'PRAGMA foreign_keys=ON;', $schema, $views, $manga, $seed,
-    "INSERT INTO chapters(manga_id,url,name,read,bookmark,last_page_read,chapter_number,source_order,date_fetch,date_upload) VALUES(1,'/new','New',0,0,0,3,0,0,0);"
-    'INSERT INTO history(chapter_id,last_read,time_read) VALUES(43,2000,10);'
-    'BEGIN;', $mergeNew, 'DELETE FROM chapters WHERE _id IN (8,42);', 'COMMIT;'
-    'SELECT last_read=2000 AND time_read=85 FROM history WHERE chapter_id=43;'
-    'SELECT sum(time_read)=85 AND count(*)=1 FROM history;'
+# AndroidxSqliteDriver temporarily disables foreign keys during a schema migration.
+$upgraded = @(
+    'PRAGMA foreign_keys=OFF;', $legacy, $manga, $seed,
+    'BEGIN;', $upgrade, 'COMMIT;', 'PRAGMA foreign_keys=ON;'
+)
+Assert-Sql 'Jasmine upgrade retains chapter identities, progress, history and cascading references' ($upgraded + @(
+    'SELECT count(*)=1 FROM manga WHERE id=1 AND remote_url=''/manga'';'
+    'SELECT count(*)=1 FROM chapter WHERE id=8 AND user_read AND user_bookmark AND user_last_page_read=17;'
+    'SELECT count(*)=1 FROM chapter WHERE id=42 AND NOT user_read AND user_last_page_read=9;'
+    'SELECT count(*)=1 FROM history WHERE manga_id=1 AND chapter_id=8 AND read_at=1000 AND read_duration=50;'
+    'SELECT count(*)=1 FROM history WHERE manga_id=1 AND chapter_id=42 AND read_at IS NULL AND read_duration=25;'
     'SELECT count(*)=0 FROM pragma_foreign_key_check;'
-    'DELETE FROM chapters WHERE _id=43;'
+    'SELECT count(*)=1 FROM libraryView;'
+    'SELECT count(*)>=0 FROM updatesView;'
+    'SELECT count(*)>=0 FROM historyView;'
+    'SELECT instr(sql,''AUTOINCREMENT'')>0 FROM sqlite_master WHERE name=''chapter'';'
+    'DELETE FROM manga WHERE id=1;'
+    'SELECT count(*)=0 FROM chapter;'
     'SELECT count(*)=0 FROM history;'
-) 4
+)) 12
+
+$insertChapter = @"
+INSERT INTO chapter(manga_id,remote_url,remote_name,remote_scanlators,remote_order,remote_memo,
+    remote_content_access,remote_stats,remote_has_music,user_read,user_bookmark,user_last_page_read,state_date_fetch)
+VALUES(1,'/new','New','[]',0,X'7B7D',0,'{}',0,0,0,0,500);
+"@
+foreach ($deleted in @('_id=42', '1=1')) {
+    Assert-Sql "upgrade preserves deleted chapter IDs ($deleted)" @(
+        'PRAGMA foreign_keys=OFF;', $legacy, $manga, $seed,
+        "DELETE FROM chapters WHERE $deleted;"
+        'BEGIN;', $upgrade, 'COMMIT;', 'PRAGMA foreign_keys=ON;',
+        $insertChapter
+        "SELECT id>42 FROM chapter WHERE remote_url='/new';"
+        'SELECT count(*)=0 FROM pragma_foreign_key_check;'
+    ) 2
+}
+
+$mergeNew = $merge.Replace(':mangaId', '1').Replace(':chapterId', '43').Replace(':previousChapterIds', '(8,42)')
+Assert-Sql 'history merge preserves duration and latest date then cascades on actual deletion' ($upgraded + @(
+    $insertChapter
+    'INSERT INTO history(manga_id,chapter_id,read_at,read_duration) VALUES(1,43,2000,10);'
+    'BEGIN;', $mergeNew, 'DELETE FROM chapter WHERE id IN (8,42);', 'COMMIT;'
+    'SELECT read_at=2000 AND read_duration=85 FROM history WHERE chapter_id=43;'
+    'SELECT sum(read_duration)=85 AND count(*)=1 FROM history;'
+    'SELECT count(*)=0 FROM pragma_foreign_key_check;'
+    'DELETE FROM chapter WHERE id=43;'
+    'SELECT count(*)=0 FROM history;'
+)) 4
 
 Assert-Sql 'fresh database never reuses a deleted maximum ID' @(
-    'PRAGMA foreign_keys=ON;', $schema, $manga, $seed,
-    'DELETE FROM chapters;'
-    "INSERT INTO chapters(manga_id,url,name,read,bookmark,last_page_read,chapter_number,source_order,date_fetch,date_upload) VALUES(1,'/new','New',0,0,0,-1,0,0,0);"
-    "SELECT _id>42 FROM chapters WHERE url='/new';"
+    $schema
+    $insertChapter
+    'DELETE FROM chapter;'
+    $insertChapter
+    "SELECT id>1 FROM chapter WHERE remote_url='/new';"
 ) 1

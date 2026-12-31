@@ -3,9 +3,9 @@ package eu.kanade.tachiyomi.data.notification
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.source.Source
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -52,7 +52,7 @@ class NotificationMarkAsReadTest {
     fun `deletion waits for successful commit and uses read copies retaining bookmarks`() = runTest {
         val entered = CompletableDeferred<Unit>()
         val committed = CompletableDeferred<Unit>()
-        coEvery { repository.updateAll(listOf(ChapterUpdate(id = chapter.id, read = true))) } coAnswers {
+        coEvery { repository.updateAll(match { it.single().id == chapter.id && it.single().read == true }) } coAnswers {
             entered.complete(Unit)
             committed.await()
         }
@@ -61,12 +61,12 @@ class NotificationMarkAsReadTest {
         }
         entered.await()
         assertFalse(marking.isCompleted)
-        verify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
+        coVerify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
 
         committed.complete(Unit)
         marking.await()
 
-        verify(exactly = 1) { downloads.deleteChapters(listOf(chapter.copy(read = true)), manga, source) }
+        coVerify(exactly = 1) { downloads.deleteChapters(listOf(chapter.copy(read = true)), manga, source) }
         assertEquals(false, chapter.read)
     }
 
@@ -77,17 +77,18 @@ class NotificationMarkAsReadTest {
             receiver.markAsRead(arrayOf(chapter.url), manga.id)
             throw AssertionError("Expected persistence failure")
         } catch (_: IOException) {
-            verify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
+            coVerify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
         }
     }
 
     @Test
     fun `disabled automatic deletion still commits only the read flag`() = runTest {
         every { preferences.removeAfterMarkedAsRead.get() } returns false
-        coEvery { repository.updateAll(listOf(ChapterUpdate(id = chapter.id, read = true))) } returns Unit
+        coEvery { repository.updateAll(match { it.single().id == chapter.id && it.single().read == true }) } returns
+            Unit
 
         receiver.markAsRead(arrayOf(chapter.url), manga.id)
 
-        verify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
+        coVerify(exactly = 0) { downloads.deleteChapters(any(), any(), any()) }
     }
 }

@@ -38,8 +38,8 @@ class DownloadManagerDeletionTest {
             writerFinished.await()
         }
         val directory = mockk<UniFile> { every { delete() } returns true }
-        every { provider.findMangaDir(manga.title, source) } returns directory
-        every { provider.findSourceDir(source) } returns null
+        coEvery { provider.findMangaDir(manga.title, source) } returns directory
+        coEvery { provider.findSourceDir(source) } returns null
         val deletion = async { manager.deleteMangaAndAwait(manga) }
         withTimeout(5_000) { stopped.await() }
         assertFalse(deletion.isCompleted)
@@ -53,7 +53,7 @@ class DownloadManagerDeletionTest {
     @Test
     fun `failed recursive delete throws and rebuilds rather than claiming cache removal`() {
         val directory = mockk<UniFile> { every { delete() } returns false }
-        every { provider.findMangaDir(manga.title, source) } returns directory
+        coEvery { provider.findMangaDir(manga.title, source) } returns directory
 
         assertThrows(IOException::class.java) { runBlocking { manager.deleteMangaAndAwait(manga) } }
 
@@ -70,8 +70,8 @@ class DownloadManagerDeletionTest {
             every { listFiles() } returns emptyArray()
             every { delete() } returns false
         }
-        every { provider.findMangaDir(manga.title, source) } returns directory
-        every { provider.findSourceDir(source) } returns sourceDirectory
+        coEvery { provider.findMangaDir(manga.title, source) } returns directory
+        coEvery { provider.findSourceDir(source) } returns sourceDirectory
 
         assertThrows(IOException::class.java) { runBlocking { manager.deleteMangaAndAwait(manga) } }
 
@@ -81,8 +81,8 @@ class DownloadManagerDeletionTest {
 
     @Test
     fun `already missing directory still clears stale manga cache`() = runBlocking {
-        every { provider.findMangaDir(manga.title, source) } returns null
-        every { provider.findSourceDir(source) } returns null
+        coEvery { provider.findMangaDir(manga.title, source) } returns null
+        coEvery { provider.findSourceDir(source) } returns null
         manager.deleteMangaAndAwait(manga)
         coVerify(exactly = 1) { cache.removeManga(manga) }
     }

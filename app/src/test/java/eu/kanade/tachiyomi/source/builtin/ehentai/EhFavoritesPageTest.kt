@@ -45,7 +45,7 @@ class EhFavoritesPageTest {
             "<p>Your IP address has been temporarily banned</p>",
             "<p>No hits found.</p><a id='dnext' href='?next=1'>Next</a>",
         )) {
-            assertThrows(IllegalStateException::class.java) { parseEhFavoritesPage(html, url) }
+            assertThrows(IllegalStateException::class.java) { val _ = parseEhFavoritesPage(html, url) }
         }
     }
 
@@ -53,7 +53,7 @@ class EhFavoritesPageTest {
     fun `invalid or foreign pagination cannot silently terminate a snapshot`() {
         for (next in listOf("https://other.example/favorites.php?next=1", url, "https://e-hentai.org/login.php")) {
             assertThrows(IllegalStateException::class.java) {
-                parseEhFavoritesPage(gallery + "<a id='dnext' href='$next'>Next</a>", url)
+                val _ = parseEhFavoritesPage(gallery + "<a id='dnext' href='$next'>Next</a>", url)
             }
         }
     }

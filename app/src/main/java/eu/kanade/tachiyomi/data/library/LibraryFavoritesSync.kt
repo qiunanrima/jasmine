@@ -40,7 +40,7 @@ class LibraryFavoritesSync(
         val existing = getCategories.await().firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
         if (existing != null) return existing
 
-        createCategoryWithName.await(cleanName)
+        val _ = createCategoryWithName.await(cleanName)
         return getCategories.await().firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
     }
 

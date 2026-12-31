@@ -21,9 +21,7 @@ import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.io.TempDir
 import tachiyomi.domain.manga.model.Manga
-import java.io.File
 import java.io.IOException
 
 class MigrateDialogViewModelTest {
@@ -35,12 +33,9 @@ class MigrateDialogViewModelTest {
     private val target = Manga.create().copy(id = 2, source = 20)
     private lateinit var viewModel: MigrateDialogViewModel
 
-    @TempDir
-    lateinit var tempDir: File
-
     @BeforeEach
     fun setUp() {
-        every { covers.getCustomCoverFile(current.id) } returns File(tempDir, "missing-cover")
+        every { covers.hasCustomCover(current.id) } returns false
         every { preferences.migrationFlags.get() } returns emptySet()
         viewModel = MigrateDialogViewModel(preferences, covers, downloads, migrate)
         viewModel.init(current, target)
@@ -68,7 +63,7 @@ class MigrateDialogViewModelTest {
         coEvery { migrate(current, target, false, any()) } throws CancellationException("cancel")
         var cancelled = false
         try {
-            viewModel.migrateManga(false)
+            val _ = viewModel.migrateManga(false)
         } catch (_: CancellationException) {
             cancelled = true
         }
@@ -91,7 +86,7 @@ class MigrateDialogViewModelTest {
         started.await()
         try {
             assertFalse(viewModel.migrateManga(false))
-            coVerify(exactly = 1) { migrate(current, target, any(), any()) }
+            coVerify(exactly = 1) { val _ = migrate(current, target, any(), any()) }
         } finally {
             release.complete(Unit)
         }

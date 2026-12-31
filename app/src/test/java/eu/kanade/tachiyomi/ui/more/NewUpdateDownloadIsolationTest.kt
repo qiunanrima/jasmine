@@ -120,6 +120,6 @@ class NewUpdateDownloadIsolationTest {
                     .build()
             }
             .build()
-        return NewUpdateScreenModel("", "https://example.test/update.apk", context, network)
+        return NewUpdateScreenModel("", "https://example.test/update.apk", context, network, mockk(relaxed = true))
     }
 }

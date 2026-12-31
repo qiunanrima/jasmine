@@ -53,16 +53,17 @@ class DownloaderLifecycleTest {
     private val chapter = Chapter.create().copy(id = 2, mangaId = 1)
 
     @BeforeEach
-    fun setUp() {
+    fun setUp() = runBlocking {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         val store = mockk<DownloadStore>(relaxed = true)
         coEvery { store.restore() } returns emptyList()
         downloader = Downloader(
+            CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default),
             mockk(), provider, mockk(), mockk(), mockk(), preferences, mockk(), mockk(), mockk(),
             store, mockk(relaxed = true),
         )
         every { preferences.parallelSourceLimit.changes() } returns flow { kotlinx.coroutines.awaitCancellation() }
-        downloader.updateQueue(listOf(Download(source, manga, chapter)))
+        downloader.updateQueue { listOf(Download(source, manga, chapter)) }
     }
 
     @AfterEach
@@ -111,7 +112,7 @@ class DownloaderLifecycleTest {
     }
 
     @Test
-    fun `cancelled worker cannot acquire ownership`() {
+    fun `cancelled worker cannot acquire ownership`() = runBlocking {
         val owner = downloader.startForWorker()!!
         assertTrue(downloader.startForWorker { false } == null)
         assertTrue(downloader.isRunning(owner))
@@ -122,16 +123,19 @@ class DownloaderLifecycleTest {
     fun `awaited manga deletion joins real cancelled chapter writer before deleting files`() = runBlocking {
         mockkObject(DiskUtil)
         every { DiskUtil.getAvailableStorageSpace(any<UniFile>()) } returns Long.MAX_VALUE
+        every { preferences.parallelPageLimit.get() } returns 1
         every { preferences.parallelSourceLimit.changes() } returns flowOf(1)
         val directory = mockk<UniFile>(relaxed = true) {
             every { createDirectory(any()) } returns mockk(relaxed = true)
             every { delete() } returns true
         }
-        every { provider.getMangaDir(manga.title, source) } returns Result.success(directory)
+        coEvery { provider.getMangaDir(manga.title, source) } returns Result.success(directory)
         every { libraryPreferences.disallowNonAsciiFilenames.get() } returns false
-        every { provider.getChapterDirName(any(), any(), any(), any()) } returns "chapter"
-        every { provider.findMangaDir(manga.title, source) } returns directory
-        every { provider.findSourceDir(source) } returns null
+        every { libraryPreferences.enableChapterNameHash.get() } returns false
+        every { provider.getChapterDirName(any(), any(), any(), any(), any()) } returns "chapter"
+        every { directory.findFile(any()) } returns null
+        coEvery { provider.findMangaDir(manga.title, source) } returns directory
+        coEvery { provider.findSourceDir(source) } returns null
         val entered = CompletableDeferred<Unit>()
         val cleaningUp = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -149,14 +153,14 @@ class DownloaderLifecycleTest {
             mockk(), provider, mockk(relaxed = true), mockk(), mockk(), mockk(), sources,
             preferences, downloader, mockk(),
         )
-        downloader.startForWorker()!!
+        assertTrue(downloader.startForWorker() != null)
         withTimeout(5_000) { entered.await() }
         val deletion = async { manager.deleteMangaAndAwait(manga) }
         try {
             withTimeout(5_000) { cleaningUp.await() }
             assertFalse(deletion.isCompleted)
             verify(exactly = 0) { directory.delete() }
-            downloader.updateQueue(listOf(Download(source, manga, chapter)))
+            downloader.updateQueue { listOf(Download(source, manga, chapter)) }
             assertTrue(downloader.queueState.value.isEmpty())
         } finally {
             release.complete(Unit)
@@ -165,7 +169,7 @@ class DownloaderLifecycleTest {
         verify(exactly = 1) { directory.delete() }
         assertTrue(downloader.queueState.value.isEmpty())
         assertFalse(downloader.isRunning)
-        downloader.updateQueue(listOf(Download(source, manga, chapter)))
+        downloader.updateQueue { listOf(Download(source, manga, chapter)) }
         assertTrue(downloader.queueState.value.isNotEmpty())
     }
 

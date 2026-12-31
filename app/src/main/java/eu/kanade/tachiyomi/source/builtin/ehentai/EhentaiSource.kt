@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.source.builtin.ehentai
 
 import android.content.Context
 import android.webkit.CookieManager
+import androidx.core.content.edit
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
@@ -52,7 +53,7 @@ class EhentaiSource(
 ) : BaseAlignedMangaSource(), MangaUrlIdentitySource {
 
     override val name: String = "E-Hentai"
-    override val lang: String = "all"
+    override val language: String = "mul"
     private val authenticationVersion = MutableStateFlow(0L)
     val authenticationChanges = authenticationVersion.asStateFlow()
 
@@ -196,9 +197,7 @@ class EhentaiSource(
     }
 
     override fun logout() {
-        getSourcePreferences().edit()
-            .remove(PREF_KEY_COOKIE)
-            .apply()
+        getSourcePreferences().edit { remove(PREF_KEY_COOKIE) }
         cachedEhClient?.updateCookie(null)
         val manager = CookieManager.getInstance()
         for (url in listOf("https://forums.e-hentai.org", "https://e-hentai.org", "https://exhentai.org")) {
@@ -238,7 +237,7 @@ class EhentaiSource(
 
     private fun persistCookie(cookie: String) {
         require(hasAuthCookies(cookie)) { "Cookie 缺少有效的 ipb_member_id 或 ipb_pass_hash" }
-        getSourcePreferences().edit().putString(PREF_KEY_COOKIE, cookie).apply()
+        getSourcePreferences().edit { putString(PREF_KEY_COOKIE, cookie) }
         cachedEhClient?.updateCookie(cookie)
         val manager = CookieManager.getInstance()
         cookie.split(';').forEach { part ->
@@ -390,7 +389,7 @@ class EhentaiSource(
                     append("\n标签: ").append(translatedTags.joinToString(", "))
                 }
             }
-            this.genre = translatedTags.joinToString(", ")
+            this.genres = translatedTags
             this.status = SManga.COMPLETED
         }
     }
@@ -403,7 +402,7 @@ class EhentaiSource(
             val ch = SChapter.create().apply {
                 this.url = "/comic/$cleanId/chapter/1"
                 this.name = "全本 (${detail.pageCount}P)"
-                this.chapter_number = 1f
+                this.number = "1"
             }
             listOf(ch)
         } else {
@@ -413,7 +412,7 @@ class EhentaiSource(
                     val startP = (chNum - 1) * 20 + 1
                     val endP = (chNum * 20).coerceAtMost(detail.pageCount)
                     this.name = "第 $chNum 卷/部分 ($startP - $endP P)"
-                    this.chapter_number = chNum.toFloat()
+                    this.number = chNum.toString()
                 }
             }.reversed()
         }
@@ -429,7 +428,7 @@ class EhentaiSource(
         val quality = prefs.getString(PREF_KEY_QUALITY, "75")?.toIntOrNull() ?: 75
         val width = prefs.getString(PREF_KEY_WIDTH, "1280")?.toIntOrNull() ?: 1280
 
-        res.images.mapIndexed { index, img ->
+        res.images.map { img ->
             val imgUrl = if (useProxy) {
                 img.toProxyUrl(
                     baseUrl = baseUrl,
@@ -440,7 +439,7 @@ class EhentaiSource(
                 img.url
             }
             val isViewerPage = imgUrl.contains("/s/")
-            Page(index, url = imgUrl, imageUrl = if (isViewerPage) null else imgUrl)
+            Page(url = imgUrl, imageUrl = if (isViewerPage) null else imgUrl)
         }
     }
 

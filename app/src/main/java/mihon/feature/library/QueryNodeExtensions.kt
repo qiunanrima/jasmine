@@ -2,7 +2,7 @@ package mihon.feature.library
 
 import eu.kanade.tachiyomi.ui.library.LibraryItem
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import kotlinx.datetime.toLocalDateTime
 import mihon.domain.library.model.search.AndNode
 import mihon.domain.library.model.search.ComparisonField
@@ -108,21 +108,24 @@ private fun FieldQueryNode.matches(item: LibraryItem): Boolean {
 private fun ComparisonQueryNode.matches(item: LibraryItem): Boolean {
     val manga = item.libraryManga.manga
 
-    fun compareDates(timestamp: Long, value: String): Boolean? {
+    fun compareDates(date: LocalDate, value: String): Boolean? {
         val inputDate = runCatching { LocalDate.parse(value) }.getOrNull() ?: return null
-        val mangaDate = Instant.fromEpochMilliseconds(timestamp).toLocalDateTime(TimeZone.currentSystemDefault()).date
-        return queryComparator.apply(mangaDate, inputDate)
+        return queryComparator.apply(date, inputDate)
+    }
+
+    fun compareDates(date: Instant, value: String): Boolean? {
+        return compareDates(date.toLocalDateTime(TimeZoneContext.System.currentTimeZone()).date, value)
     }
 
     val match = when (field) {
         ComparisonField.ID -> value.toLongOrNull()?.let { queryComparator.apply(manga.id, it) }
 
-        ComparisonField.DATE_ADDED -> compareDates(manga.dateAdded, value)
+        ComparisonField.DATE_ADDED -> manga.favoriteAt?.let { compareDates(it, value) }
 
         ComparisonField.FETCH_INTERVAL -> value.toIntOrNull()
             ?.let { queryComparator.apply(abs(manga.fetchInterval), it) }
 
-        ComparisonField.NEXT_UPDATE -> compareDates(manga.nextUpdate, value)
+        ComparisonField.NEXT_UPDATE -> manga.nextUpdate?.let { compareDates(it, value) }
 
         ComparisonField.UNREAD -> {
             value.toLongOrNull()?.let {

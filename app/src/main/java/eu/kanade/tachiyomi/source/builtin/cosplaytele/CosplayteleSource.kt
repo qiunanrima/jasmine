@@ -38,7 +38,7 @@ class CosplayteleSource(
 ) : BaseAlignedMangaSource() {
 
     override val name: String = "CosplayTele"
-    override val lang: String = "all"
+    override val language: String = "mul"
 
     override val baseUrl: String
         get() = getSourcePreferences().getString(PREF_KEY_BASE_URL, CTConstants.DEFAULT_BASE_URL)
@@ -158,7 +158,7 @@ class CosplayteleSource(
             val genres = mutableListOf<String>()
             detail.categories.forEach { genres.add(it.name) }
             genres.addAll(detail.tags)
-            this.genre = genres.distinct().joinToString(", ")
+            this.genres = genres.distinct()
             this.status = SManga.COMPLETED
             this.thumbnail_url = detail.coverImageUrl?.takeIf { it.isNotBlank() } ?: detail.thumbnailUrl.orEmpty()
         }
@@ -170,7 +170,7 @@ class CosplayteleSource(
         val chapter = SChapter.create().apply {
             this.url = "/${detail.slug.trim('/')}"
             this.name = if (count > 0) "全套图集 (${count}P)" else "全套图集"
-            this.chapter_number = 1f
+            this.number = "1"
             this.date_upload = parseIsoDate(detail.publishedDate)
         }
         listOf(chapter)
@@ -179,8 +179,8 @@ class CosplayteleSource(
     override suspend fun fetchComicPages(chapter: SChapter): List<Page> = withContext(Dispatchers.IO) {
         val comicId = extractComicId(chapter.url)
         val detail = getClient().getPostDetail(comicId).getOrThrow()
-        detail.images.mapIndexed { index, img ->
-            Page(index, url = img.url, imageUrl = img.url)
+        detail.images.map { img ->
+            Page(url = img.url, imageUrl = img.url)
         }
     }
 
@@ -227,7 +227,7 @@ class CosplayteleSource(
                 this.title = post.title
                 this.thumbnail_url = post.thumbnailUrl.orEmpty()
                 this.author = post.cosplayer.takeIf { !it.isNullOrBlank() } ?: "CosplayTele"
-                this.genre = post.categories.joinToString(", ") { it.name }
+                this.genres = post.categories.map { it.name }
                 this.status = SManga.COMPLETED
             }
         }
