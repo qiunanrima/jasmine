@@ -28,10 +28,13 @@ import io.github.jukomu.jmcomic.core.client.JmComicClient
 import io.github.jukomu.jmcomic.core.config.JmConfiguration
 import io.github.jukomu.jmcomic.core.crypto.JmImageTool
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import mihon.core.metro.AppCoroutineScope
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -43,6 +46,7 @@ import java.net.Proxy
 @SingleIn(AppScope::class)
 class JmcomicSource(
     private val context: Context,
+    @AppCoroutineScope private val scope: CoroutineScope,
 ) : BaseAlignedMangaSource() {
 
     override val name: String = "JMComic"
@@ -556,11 +560,16 @@ class JmcomicSource(
 
     @Synchronized
     private fun invalidateClient() {
+        val previous = cachedJmClient
         clientGeneration++
         cachedJmClient = null
         authenticatedAccount = null
         authenticatedClient = null
         cachedImageClient = null
+        // A discovered node list owns a probe scheduler. Closing it can wait for in-flight calls.
+        if (previous != null) {
+            scope.launch(Dispatchers.IO) { previous.close() }
+        }
     }
 
     private suspend fun ensureLoggedIn() = loginMutex.withLock {
